@@ -280,11 +280,11 @@ runs:
         fi
         ln -s "$HOME/Library/Keychains" "$home/Library/Keychains"
         AGY_HOME="$home" SYSTEM_FILE="$dir/system.md" MATERIAL_FILE="$dir/material.md" MESSAGE_FILE="$dir/message.jsonl" \
-          node "$GITHUB_ACTION_PATH/agy.mjs" prepare
+          SCHEMA_FILE="$dir/answer-schema.json" node "$GITHUB_ACTION_PATH/agy.mjs" prepare
         status=0
         (cd "$work" && env -i PATH=/usr/bin:/bin HOME="$home" AGY_CLI_DISABLE_AUTO_UPDATE=true "$agy" \
           --agent gemini-review --model gemini-4-neon-high --print-timeout 15m --disable-slash-commands \
-          --input-format stream-json --output-format stream-json \
+          --input-format stream-json --output-format stream-json --json-schema "$dir/answer-schema.json" \
           < "$dir/message.jsonl" > "$dir/stream.jsonl") || status=$?
         STREAM_FILE="$dir/stream.jsonl" AGY_EXIT_STATUS="$status" RESPONSE_FILE="$dir/response.txt" FAILURE_FILE="$dir/call-failure.txt" \
           node "$GITHUB_ACTION_PATH/agy.mjs" read
