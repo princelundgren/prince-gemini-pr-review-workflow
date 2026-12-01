@@ -41,6 +41,57 @@ jobs:
 It runs beside the Claude review and needs the `CI_SECRETS_AWS_ACCOUNT` secret and a reader role
 that trusts the calling repository.
 
+### Private repositories, through Antigravity CLI
+
+A private repository can run the review action itself with `call: antigravity`, on a self-hosted
+macOS runner whose user has signed Antigravity CLI (`agy`) in from the desktop, so the review is
+paid by that user's subscription and reads no key:
+
+```yaml
+name: Gemini review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: gemini-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # A person's ready pull request from a branch here; bots' pull requests stay off the runner.
+    if: >-
+      github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.type == 'User'
+    runs-on: [self-hosted, gemini-review]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: princelundgren/prince-gemini-pr-review-workflow/.github/actions/review@v1
+        with:
+          call: antigravity
+```
+
+agy runs with a home directory of its own that holds only the review's settings and an agent with an
+empty tool list. agy still offers it `manage_task`, but any tool step fails the run before anything
+is posted, as does a start without the review's settings and agent.
+
+The runner runs as its user, with that user's keys and signed-in sessions, and under `pull_request`
+the workflow is the branch's own: anyone who can push a branch, people, apps and bots alike, can run
+their own steps on it. So, before registering one:
+
+- Register it to the one repository, or to a runner group that only selected private repositories
+  can use.
+- Keep "Run workflows from fork pull requests" off for those repositories.
+- Install it outside any git repository: agy loads agent files from every folder up to a
+  repository's root, and the action refuses to run there.
+
 ## License
 
 [MIT](LICENSE)

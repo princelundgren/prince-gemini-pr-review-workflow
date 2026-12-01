@@ -25,7 +25,7 @@ jobs:
       - run: node --test
       - run: npx tsc --noEmit -p .
 
-      # Runs the action's own "Ask Gemini" script with a stand-in for gemini-api that answers with
+      # Runs the action's own "Ask Gemini through the API" script with a stand-in for gemini-api that answers with
       # its environment and records its arguments, so the check fails if env -i lets anything else
       # through, a value changes, or a flag of the call is dropped or changed.
       - name: Check that Gemini's process gets only PATH, HOME and the key, and the call's arguments
@@ -44,7 +44,7 @@ jobs:
           chmod +x "$stand_in"
           echo "the system prompt" > "$RUNNER_TEMP/gemini/system.md"
           : > "$RUNNER_TEMP/gemini/material.md"
-          yq '.runs.steps[] | select(.name == "Ask Gemini") | .run' .github/actions/review/action.yml > "$RUNNER_TEMP/ask-gemini.sh"
+          yq '.runs.steps[] | select(.id == "ask") | .run' .github/actions/review/action.yml > "$RUNNER_TEMP/ask-gemini.sh"
           GITHUB_ACTION_PATH="$PWD/.github/actions/review" bash -eo pipefail "$RUNNER_TEMP/ask-gemini.sh"
           seen=$(cat "$RUNNER_TEMP/gemini/response.txt")
           expected="GEMINI_API_KEY HOME PATH|/usr/bin:/bin|$RUNNER_TEMP/gemini-home|dummy-key"
@@ -129,21 +129,109 @@ jobs:
           console.log(`EARLIER_FAILURE=${EARLIER_FAILURE}|GEMINI_EXIT_STATUS=${GEMINI_EXIT_STATUS}`);
           STUB
 
-          # check_post <pack> <prompt> <install> <exit status> <expected output>
+          # check_post <pack> <prompt> <install> <agy> <exit status> <expected output>
           check_post() {
-            seen=$(PACK_OUTCOME="$1" PROMPT_OUTCOME="$2" INSTALL_OUTCOME="$3" GEMINI_EXIT_STATUS="$4" \
+            seen=$(PACK_OUTCOME="$1" PROMPT_OUTCOME="$2" INSTALL_OUTCOME="$3" AGY_OUTCOME="$4" GEMINI_EXIT_STATUS="$5" \
               GITHUB_ACTION_PATH="$RUNNER_TEMP/post-action" bash -eo pipefail "$RUNNER_TEMP/post.sh")
-            [ "$seen" = "$5" ] || { printf '::error::Outcomes %s %s %s gave:\n%s\nnot:\n%s\n' "$1" "$2" "$3" "$seen" "$5"; exit 1; }
+            [ "$seen" = "$6" ] || { printf '::error::Outcomes %s %s %s %s gave:\n%s\nnot:\n%s\n' "$1" "$2" "$3" "$4" "$seen" "$6"; exit 1; }
           }
 
           # The script can't evaluate expressions, so the step's env is read for what feeds each variable.
           open='$''{{'
           for wire in 'PACK_OUTCOME=steps.pack.outcome' 'PROMPT_OUTCOME=steps.prompt.outcome' \
-            'INSTALL_OUTCOME=steps.install.outcome' 'GEMINI_EXIT_STATUS=steps.ask.outputs.status'; do
+            'INSTALL_OUTCOME=steps.install.outcome' 'AGY_OUTCOME=steps.ask-agy.outcome' \
+            'GEMINI_EXIT_STATUS=steps.ask.outputs.status'; do
             fed=$(yq ".runs.steps[] | select(.name == \"Post the review\") | .env.${wire%%=*}" .github/actions/review/action.yml)
             [ "$fed" = "$open ${wire#*=} }}" ] || { echo "::error::${wire%%=*} is fed by '$fed', not '${wire#*=}'."; exit 1; }
           done
-          check_post failure skipped skipped "" "EARLIER_FAILURE=The material could not be packed; the job log says why.|GEMINI_EXIT_STATUS="
-          check_post success failure skipped "" "EARLIER_FAILURE=The prompt could not be built; the job log says why.|GEMINI_EXIT_STATUS="
-          check_post success success failure "" "EARLIER_FAILURE=The gemini-api tool could not be installed; the job log says why.|GEMINI_EXIT_STATUS="
-          check_post success success success 3 "EARLIER_FAILURE=|GEMINI_EXIT_STATUS=3"
+          check_post failure skipped skipped skipped "" "EARLIER_FAILURE=The material could not be packed; the job log says why.|GEMINI_EXIT_STATUS="
+          check_post success failure skipped skipped "" "EARLIER_FAILURE=The prompt could not be built; the job log says why.|GEMINI_EXIT_STATUS="
+          check_post success success failure skipped "" "EARLIER_FAILURE=The gemini-api tool could not be installed; the job log says why.|GEMINI_EXIT_STATUS="
+          check_post success success success skipped 3 "EARLIER_FAILURE=|GEMINI_EXIT_STATUS=3"
+          check_post success success skipped failure "" "EARLIER_FAILURE=The Antigravity call failed; the job log says why.|GEMINI_EXIT_STATUS="
+          mkdir -p "$RUNNER_TEMP/gemini"
+          echo "agy isn't signed in on this runner." > "$RUNNER_TEMP/gemini/call-failure.txt"
+          check_post success success skipped failure "" "EARLIER_FAILURE=agy isn't signed in on this runner.|GEMINI_EXIT_STATUS="
+          rm "$RUNNER_TEMP/gemini/call-failure.txt"
+
+      - name: Check which calls the action accepts where
+        run: |
+          yq '.runs.steps[] | select(.name == "Check the call") | .run' .github/actions/review/action.yml > "$RUNNER_TEMP/check-call.sh"
+          # check_call <pass or fail> <call> <has key> <visibility> <runner os>
+          check_call() {
+            if CALL="$2" HAS_KEY="$3" VISIBILITY="$4" RUNNER_OS="$5" bash -eo pipefail "$RUNNER_TEMP/check-call.sh" > /dev/null; then got=pass; else got=fail; fi
+            [ "$got" = "$1" ] || { echo "::error::call '$2', key $3, visibility '$4', $5: $got, not $1."; exit 1; }
+          }
+          check_call pass api true public Linux
+          check_call fail api false public Linux
+          check_call pass antigravity false private macOS
+          check_call fail antigravity false internal macOS
+          check_call fail antigravity false public macOS
+          check_call fail antigravity false "" macOS
+          check_call fail antigravity false private Linux
+          check_call fail other true private macOS
+
+      # Runs the action's own "Ask Gemini through Antigravity" script with a stand-in for agy that
+      # records what it was given and answers with a locked-down stream, so the check fails if env -i
+      # lets anything else through, agy's home holds more than the review's files, or a flag changes.
+      - name: Check what agy gets, and that a temporary folder inside a repository stops it
+        run: |
+          script="$RUNNER_TEMP/ask-agy.sh"
+          yq '.runs.steps[] | select(.id == "ask-agy") | .run' .github/actions/review/action.yml > "$script"
+          temp=$(realpath "$(mktemp -d)")
+          user_home="$temp/user"
+          mkdir -p "$temp/bin" "$temp/gemini" "$user_home/Library/Keychains"
+          {
+            echo "#!$(command -v node)"
+            echo "const record = '$temp/agy-record.json';"
+            cat <<'STUB'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const list = (dir, prefix = "") => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+            entry.isDirectory() ? list(path.join(dir, entry.name), `${prefix}${entry.name}/`) : [`${prefix}${entry.name}`]);
+          const home = process.env.HOME;
+          fs.writeFileSync(record, JSON.stringify({
+            env: process.env, args: process.argv.slice(2), cwd: process.cwd(), stdin: fs.readFileSync(0, "utf8"),
+            home: list(home).sort(), keychains: fs.readlinkSync(path.join(home, "Library/Keychains")),
+          }));
+          const events = [
+            { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
+            { event: "step_update", step_update: { step_type: "agent_response" } },
+            { event: "result", result: { status: "SUCCESS", response: "the answer" } },
+          ];
+          process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+          STUB
+          } > "$temp/bin/agy"
+          chmod +x "$temp/bin/agy"
+          echo "the system prompt" > "$temp/gemini/system.md"
+          echo "the material" > "$temp/gemini/material.md"
+
+          PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"
+          [ ! -e "$temp/gemini/call-failure.txt" ] || { echo "::error::The call failed: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const { join } = require("node:path");
+            const [temp, userHome] = process.argv.slice(1);
+            const seen = JSON.parse(fs.readFileSync(join(temp, "agy-record.json"), "utf8"));
+            assert.deepEqual(seen.env, { PATH: "/usr/bin:/bin", HOME: join(temp, "gemini-home"), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+            assert.deepEqual(seen.args, ["--agent", "gemini-review", "--model", "gemini-4-neon-high", "--print-timeout", "15m",
+              "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"]);
+            assert.equal(seen.cwd, join(temp, "gemini-work"));
+            assert.deepEqual(seen.home, [".gemini/antigravity-cli/settings.json", ".gemini/config/agents/gemini-review.md", "Library/Keychains"]);
+            assert.equal(seen.keychains, join(userHome, "Library/Keychains"));
+            assert.equal(seen.stdin, JSON.stringify({ event: "user", message: { content: "the material\n" } }) + "\n");
+            assert.equal(fs.readFileSync(join(temp, "gemini/response.txt"), "utf8"), "the answer");
+          ' "$temp" "$user_home"
+
+          inside=$(realpath "$(mktemp -d)")
+          git init -q "$inside"
+          mkdir -p "$inside/gemini"
+          cp "$temp/gemini/system.md" "$temp/gemini/material.md" "$inside/gemini/"
+          if PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$inside" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"; then
+            echo "::error::A temporary folder inside a git repository passed."
+            exit 1
+          fi
+          grep -q 'inside a git repository' "$inside/gemini/call-failure.txt" || { echo "::error::No reason was written for the git repository."; exit 1; }

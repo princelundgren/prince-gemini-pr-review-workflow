@@ -149,7 +149,7 @@ async function readIfPresent(path) {
 
 /**
  * Posts Gemini's answer as one COMMENT review. Never throws and never logs the model's text.
- * `earlierFailure`, when set, names the step that kept Gemini from being asked, and is posted as the failure instead.
+ * `earlierFailure`, when set, is the action's own account of what kept Gemini from answering, and is posted as the failure instead.
  * `geminiExitStatus`, when set and not 0, is the exit status of the failed gemini-api call; the notice names it
  * and leaves the error itself to the job log, where secrets are masked.
  * @param {{ repo: string, pr: number, sha: string, responseFile: string, diffFile: string, packReport: string, token: string, earlierFailure?: string, geminiExitStatus?: number, fetch?: typeof fetch }} input
