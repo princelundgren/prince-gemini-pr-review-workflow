@@ -1,4 +1,5 @@
 // @ts-check
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -253,7 +254,7 @@ async function main() {
   await post(readEnv(process.env));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((error) => {
     console.log(`::warning::${error instanceof Error ? error.message : String(error)}`);
   });
