@@ -8,7 +8,7 @@ import { AGENT, agentFile, prepare, read, readStream, userMessage } from "../.gi
 
 const init = { event: "init", conversation_id: "c", init: { cwd: "/w", tools: ["run_command", "read_file"], permission_mode: "strict", agent: AGENT } };
 const answer = { event: "step_update", step_update: { step_index: 2, state: "DONE", step_type: "agent_response", text_delta: "{}" } };
-const success = { event: "result", result: { status: "SUCCESS", response: '{"summary":{}}' } };
+const success = { event: "result", result: { status: "SUCCESS", response: '{"summary":{}}\n', structured_output: { summary: {} } } };
 /** @param {object[]} events */
 const stream = (...events) => events.map((event) => JSON.stringify(event)).join("\n") + "\n";
 
@@ -45,8 +45,8 @@ test("readStream refuses a step type it doesn't know", () => {
   assert.equal(readStream(stream(init, browser, success), 0).ok, false);
 });
 
-test("readStream accepts the prompt, answer and checkpoint steps", () => {
-  const steps = ["user_input", "agent_response", "checkpoint"].map((step_type) => ({ event: "step_update", step_update: { step_type } }));
+test("readStream accepts the prompt, answer, checkpoint and finish steps", () => {
+  const steps = ["user_input", "agent_response", "checkpoint", "finish"].map((step_type) => ({ event: "step_update", step_update: { step_type } }));
   assert.equal(readStream(stream(init, ...steps, success), 0).ok, true);
 });
 
@@ -109,15 +109,18 @@ test("readStream refuses an event it doesn't know", () => {
   assert.deepEqual(outcome, { ok: false, reason: "agy wrote an event the review doesn't know, so nothing it said is posted." });
 });
 
-test("readStream refuses a successful result with no response", () => {
-  const empty = { event: "result", result: { status: "SUCCESS" } };
-  assert.deepEqual(readStream(stream(init, empty), 0), { ok: false, reason: "agy's result has no response." });
+test("readStream refuses a successful result with only a free-text response", () => {
+  const freeText = { event: "result", result: { status: "SUCCESS", response: '{"summary":{}}' } };
+  assert.deepEqual(readStream(stream(init, freeText), 0), {
+    ok: false,
+    reason: "agy answered without its finish step, so the answer isn't held to the schema.",
+  });
 });
 
-test("agentFile gives the agent an explicit empty tool list and the prompt as its body", () => {
+test("agentFile gives the agent only the finish tool and the prompt as its body", () => {
   const file = agentFile("## Role\n\nReview.");
   assert.match(file, /^---\nname: gemini-review\n/);
-  assert.match(file, /\ntools: \[\]\n/);
+  assert.match(file, /\ntools: \[finish\]\n/);
   assert.ok(file.endsWith("---\n\n## Role\n\nReview."));
 });
 
@@ -133,11 +136,12 @@ beforeEach(async () => {
 });
 afterEach(() => rm(dir, { recursive: true, force: true }));
 
-test("prepare writes the settings, the agent and the message", async () => {
+test("prepare writes the settings, the agent, the message and the API call's answer schema", async () => {
   await writeFile(join(dir, "system.md"), "## Role");
   await writeFile(join(dir, "material.md"), "=== diff ===");
   const home = join(dir, "home");
-  await prepare({ home, systemFile: join(dir, "system.md"), materialFile: join(dir, "material.md"), messageFile: join(dir, "message.jsonl") });
+  const schemaFile = join(dir, "answer-schema.json");
+  await prepare({ home, systemFile: join(dir, "system.md"), materialFile: join(dir, "material.md"), messageFile: join(dir, "message.jsonl"), schemaFile });
   const settings = JSON.parse(await readFile(join(home, ".gemini/antigravity-cli/settings.json"), "utf8"));
   assert.equal(settings.toolPermission, "strict");
   assert.equal(settings.agentMode, "");
@@ -145,6 +149,8 @@ test("prepare writes the settings, the agent and the message", async () => {
   assert.ok(settings.permissions.deny.includes("command(*)"));
   assert.equal(await readFile(join(home, ".gemini/config/agents/gemini-review.md"), "utf8"), agentFile("## Role"));
   assert.equal(await readFile(join(dir, "message.jsonl"), "utf8"), userMessage("=== diff ==="));
+  const requestBody = JSON.parse(await readFile(new URL("../.github/actions/review/request-body.json", import.meta.url), "utf8"));
+  assert.deepEqual(JSON.parse(await readFile(schemaFile, "utf8")), requestBody.response_format.schema);
 });
 
 test("read writes the answer, or only the reason", async () => {

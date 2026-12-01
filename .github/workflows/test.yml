@@ -197,7 +197,8 @@ jobs:
           const events = [
             { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
             { event: "step_update", step_update: { step_type: "agent_response" } },
-            { event: "result", result: { status: "SUCCESS", response: "the answer" } },
+            { event: "step_update", step_update: { step_type: "finish" } },
+            { event: "result", result: { status: "SUCCESS", response: "free text", structured_output: { answer: "the answer" } } },
           ];
           process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
           STUB
@@ -217,12 +218,15 @@ jobs:
             const seen = JSON.parse(fs.readFileSync(join(temp, "agy-record.json"), "utf8"));
             assert.deepEqual(seen.env, { PATH: "/usr/bin:/bin", HOME: join(temp, "gemini-home"), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
             assert.deepEqual(seen.args, ["--agent", "gemini-review", "--model", "gemini-4-neon-high", "--print-timeout", "15m",
-              "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json"]);
+              "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json",
+              "--json-schema", join(temp, "gemini/answer-schema.json")]);
+            const requestBody = JSON.parse(fs.readFileSync(".github/actions/review/request-body.json", "utf8"));
+            assert.deepEqual(JSON.parse(fs.readFileSync(join(temp, "gemini/answer-schema.json"), "utf8")), requestBody.response_format.schema);
             assert.equal(seen.cwd, join(temp, "gemini-work"));
             assert.deepEqual(seen.home, [".gemini/antigravity-cli/settings.json", ".gemini/config/agents/gemini-review.md", "Library/Keychains"]);
             assert.equal(seen.keychains, join(userHome, "Library/Keychains"));
             assert.equal(seen.stdin, JSON.stringify({ event: "user", message: { content: "the material\n" } }) + "\n");
-            assert.equal(fs.readFileSync(join(temp, "gemini/response.txt"), "utf8"), "the answer");
+            assert.equal(fs.readFileSync(join(temp, "gemini/response.txt"), "utf8"), JSON.stringify({ answer: "the answer" }));
           ' "$temp" "$user_home"
 
           inside=$(realpath "$(mktemp -d)")

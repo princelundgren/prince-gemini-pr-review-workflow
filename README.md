@@ -78,9 +78,10 @@ jobs:
           call: antigravity
 ```
 
-agy runs with a home directory of its own that holds only the review's settings and an agent with an
-empty tool list. agy still offers it `manage_task`, but any tool step fails the run before anything
-is posted, as does a start without the review's settings and agent.
+agy runs with a home directory of its own that holds only the review's settings and an agent whose
+one tool is `finish`, which returns the answer in the schema the API call uses (`--json-schema`).
+agy still offers it `manage_task`, but any other tool step fails the run before anything is posted,
+as does a start without the review's settings and agent.
 
 The runner runs as its user, with that user's keys and signed-in sessions, and under `pull_request`
 the workflow is the branch's own: anyone who can push a branch, people, apps and bots alike, can run
