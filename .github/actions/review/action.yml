@@ -119,10 +119,11 @@ runs:
           --jq '.[] | select(.user.login == "github-actions[bot]" and (.body // "" | startswith("## Gemini review"))) | .body | @json' \
           > "$DIR/earlier-reviews.jsonl"
         # The checkout and the review's label are the event's commit, but the fetches above are
-        # live: after a push, the newer push's run reviews it, so this one stops without an error.
+        # live: after a push, this run stops without an error and the newer head gets a review of
+        # its own, from its push's run or, where the caller runs on a label, the label added again.
         current_head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
         if [ "$current_head" != "$EVENT_HEAD_SHA" ]; then
-          echo "::notice::The pull request's head moved from $EVENT_HEAD_SHA to $current_head during this run, so the run for the newer push reviews it."
+          echo "::notice::The pull request's head moved from $EVENT_HEAD_SHA to $current_head during this run, so this run posts nothing: the newer head is reviewed by its push's run, or by labelling the pull request again where the caller runs on a label."
           echo "head-moved=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -226,7 +227,7 @@ runs:
         ' < "$dir/response.json" > "$dir/response.txt"
         exit "$status"
 
-    # Not after a cancel: the run a newer push started reviews in its place.
+    # Not after a cancel: the run that replaced it reviews in its place, or a new label does.
     - name: Post the review
       if: ${{ !cancelled() && steps.pack.outcome != 'skipped' && steps.pack.outputs.head-moved != 'true' }}
       shell: bash
