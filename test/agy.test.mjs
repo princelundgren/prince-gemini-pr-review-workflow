@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+
+import { AGENT, agentFile, prepare, read, readStream, userMessage } from "../.github/actions/review/agy.mjs";
+
+const init = { event: "init", conversation_id: "c", init: { cwd: "/w", tools: ["run_command", "read_file"], permission_mode: "strict", agent: AGENT } };
+const answer = { event: "step_update", step_update: { step_index: 2, state: "DONE", step_type: "agent_response", text_delta: "{}" } };
+const success = { event: "result", result: { status: "SUCCESS", response: '{"summary":{}}' } };
+/** @param {object[]} events */
+const stream = (...events) => events.map((event) => JSON.stringify(event)).join("\n") + "\n";
+
+test("readStream takes the response from a locked-down run with no tool step", () => {
+  assert.deepEqual(readStream(stream(init, answer, success), 0), { ok: true, response: '{"summary":{}}' });
+});
+
+test("readStream ignores the tools init lists, which are agy's whole registry", () => {
+  const withMany = { ...init, init: { ...init.init, tools: Array.from({ length: 60 }, (_, i) => `tool_${i}`) } };
+  assert.equal(readStream(stream(withMany, success), 0).ok, true);
+});
+
+for (const [name, change] of /** @type {const} */ ([
+  ["agy's default permission mode", { permission_mode: "request-review" }],
+  ["another permission mode", { permission_mode: "always-proceed" }],
+  ["another agent", { agent: "default" }],
+  ["no agent", { agent: undefined }],
+])) {
+  test(`readStream refuses a run that started with ${name}`, () => {
+    const outcome = readStream(stream({ ...init, init: { ...init.init, ...change } }, success), 0);
+    assert.equal(outcome.ok, false);
+    assert.match(/** @type {{ reason: string }} */ (outcome).reason, /lockdown/);
+  });
+}
+
+test("readStream refuses a run with a tool step, even one that succeeded", () => {
+  const tool = { event: "step_update", step_update: { step_type: "tool", tool_name: "run_command", tool_info: { output: "secret" } } };
+  const outcome = readStream(stream(init, tool, success), 0);
+  assert.deepEqual(outcome, { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." });
+});
+
+test("readStream refuses a step type it doesn't know", () => {
+  const browser = { event: "step_update", step_update: { step_type: "browser" } };
+  assert.equal(readStream(stream(init, browser, success), 0).ok, false);
+});
+
+test("readStream accepts the prompt, answer and checkpoint steps", () => {
+  const steps = ["user_input", "agent_response", "checkpoint"].map((step_type) => ({ event: "step_update", step_update: { step_type } }));
+  assert.equal(readStream(stream(init, ...steps, success), 0).ok, true);
+});
+
+test("readStream refuses a run that started a subagent", () => {
+  const subagent = { event: "step_update", step_update: { step_type: "agent_response", subagent_info: { subagents: [] } } };
+  assert.equal(readStream(stream(init, subagent, success), 0).ok, false);
+});
+
+test("readStream says agy needs signing in when the only event is an authentication error", () => {
+  const failed = { event: "result", result: { status: "ERROR", error: "authentication failed or timed out" } };
+  const outcome = readStream(stream(failed), 1);
+  assert.equal(outcome.ok, false);
+  assert.match(/** @type {{ reason: string }} */ (outcome).reason, /isn't signed in/);
+});
+
+test("readStream names the exit status when agy stops before its session", () => {
+  assert.deepEqual(readStream("", 2), { ok: false, reason: "agy stopped before it started a session (exit status 2); the job log has its errors." });
+});
+
+test("readStream names a status agy reports, and nothing else from the result", () => {
+  const ended = { event: "result", result: { status: "ERROR", error: "quota", response: "model text" } };
+  const outcome = readStream(stream(init, ended), 1);
+  assert.deepEqual(outcome, { ok: false, reason: "agy's run ended with status ERROR; the job log has its errors." });
+});
+
+test("readStream doesn't quote a status that isn't one of agy's", () => {
+  const ended = { event: "result", result: { status: "<img src=x>" } };
+  const outcome = /** @type {{ reason: string }} */ (readStream(stream(init, ended), 1));
+  assert.match(outcome.reason, /status unknown/);
+});
+
+test("readStream refuses a second init event, whatever it says", () => {
+  assert.equal(readStream(stream(init, init, success), 0).ok, false);
+});
+
+test("readStream tolerates a null subagent_info", () => {
+  const step = { event: "step_update", step_update: { step_type: "agent_response", subagent_info: null } };
+  assert.equal(readStream(stream(init, step, success), 0).ok, true);
+});
+
+test("readStream refuses a successful result when agy then exits non-zero", () => {
+  assert.deepEqual(readStream(stream(init, success), 137), { ok: false, reason: "agy exited with status 137 after its result; the job log has its errors." });
+});
+
+test("readStream refuses a line of JSON that isn't an event object", () => {
+  assert.equal(readStream(stream(init, success) + "null\n", 0).ok, false);
+});
+
+test("readStream refuses a run with no result", () => {
+  assert.equal(readStream(stream(init, answer), 0).ok, false);
+});
+
+test("readStream refuses output that isn't JSON lines, without quoting it", () => {
+  const outcome = readStream(`${JSON.stringify(init)}\nnot json from the model\n${JSON.stringify(success)}\n`, 0);
+  assert.deepEqual(outcome, { ok: false, reason: "agy wrote a line that isn't a JSON event, so nothing it said is posted; the job log has its errors." });
+});
+
+test("readStream refuses an event it doesn't know", () => {
+  const outcome = readStream(stream(init, { event: "tool_call", name: "run_command" }, success), 0);
+  assert.deepEqual(outcome, { ok: false, reason: "agy wrote an event the review doesn't know, so nothing it said is posted." });
+});
+
+test("readStream refuses a successful result with no response", () => {
+  const empty = { event: "result", result: { status: "SUCCESS" } };
+  assert.deepEqual(readStream(stream(init, empty), 0), { ok: false, reason: "agy's result has no response." });
+});
+
+test("agentFile gives the agent an explicit empty tool list and the prompt as its body", () => {
+  const file = agentFile("## Role\n\nReview.");
+  assert.match(file, /^---\nname: gemini-review\n/);
+  assert.match(file, /\ntools: \[\]\n/);
+  assert.ok(file.endsWith("---\n\n## Role\n\nReview."));
+});
+
+test("userMessage is one line of stream-json, whatever the material holds", () => {
+  const line = userMessage("a\nb \"c\"");
+  assert.equal(line.split("\n").length, 2);
+  assert.deepEqual(JSON.parse(line), { event: "user", message: { content: "a\nb \"c\"" } });
+});
+
+/** @type {string} */ let dir;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "agy-test-"));
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+test("prepare writes the settings, the agent and the message", async () => {
+  await writeFile(join(dir, "system.md"), "## Role");
+  await writeFile(join(dir, "material.md"), "=== diff ===");
+  const home = join(dir, "home");
+  await prepare({ home, systemFile: join(dir, "system.md"), materialFile: join(dir, "material.md"), messageFile: join(dir, "message.jsonl") });
+  const settings = JSON.parse(await readFile(join(home, ".gemini/antigravity-cli/settings.json"), "utf8"));
+  assert.equal(settings.toolPermission, "strict");
+  assert.equal(settings.agentMode, "");
+  assert.equal(settings.allowNonWorkspaceAccess, false);
+  assert.ok(settings.permissions.deny.includes("command(*)"));
+  assert.equal(await readFile(join(home, ".gemini/config/agents/gemini-review.md"), "utf8"), agentFile("## Role"));
+  assert.equal(await readFile(join(dir, "message.jsonl"), "utf8"), userMessage("=== diff ==="));
+});
+
+test("read writes the answer, or only the reason", async () => {
+  const paths = { streamFile: join(dir, "s"), responseFile: join(dir, "r"), failureFile: join(dir, "f") };
+  await writeFile(paths.streamFile, stream(init, success));
+  assert.equal(await read({ ...paths, exitStatus: 0 }), true);
+  assert.equal(await readFile(paths.responseFile, "utf8"), '{"summary":{}}');
+
+  await rm(paths.responseFile);
+  await writeFile(paths.streamFile, "");
+  assert.equal(await read({ ...paths, exitStatus: 3 }), false);
+  await assert.rejects(readFile(paths.responseFile));
+  assert.match(await readFile(paths.failureFile, "utf8"), /exit status 3/);
+});

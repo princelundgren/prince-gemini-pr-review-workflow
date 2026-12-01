@@ -7,6 +7,7 @@ import { test } from "node:test";
 
 // What each script's main says when it runs with no arguments or variables, which it never says if it doesn't run.
 for (const [script, said] of /** @type {const} */ ([
+  ["agy.mjs", /unknown command/],
   ["pack.mjs", /usage: node pack\.mjs/],
   ["post.mjs", /REPO is not set/],
 ])) {
