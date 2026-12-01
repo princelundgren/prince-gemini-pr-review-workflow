@@ -1,4 +1,5 @@
 // @ts-check
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -148,7 +149,7 @@ async function readIfPresent(path) {
 
 /**
  * Posts Gemini's answer as one COMMENT review. Never throws and never logs the model's text.
- * `earlierFailure`, when set, names the step that kept Gemini from being asked, and is posted as the failure instead.
+ * `earlierFailure`, when set, is the action's own account of what kept Gemini from answering, and is posted as the failure instead.
  * `geminiExitStatus`, when set and not 0, is the exit status of the failed gemini-api call; the notice names it
  * and leaves the error itself to the job log, where secrets are masked.
  * @param {{ repo: string, pr: number, sha: string, responseFile: string, diffFile: string, packReport: string, token: string, earlierFailure?: string, geminiExitStatus?: number, fetch?: typeof fetch }} input
@@ -253,7 +254,7 @@ async function main() {
   await post(readEnv(process.env));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((error) => {
     console.log(`::warning::${error instanceof Error ? error.message : String(error)}`);
   });

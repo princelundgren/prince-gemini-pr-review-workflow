@@ -57,7 +57,7 @@ jobs:
       # path would point into it. A change to the action lands first and a second commit moves the
       # pin to it.
       - name: Review the pull request
-        uses: princelundgren/prince-gemini-pr-review-workflow/.github/actions/review@26d98278627b0b1eed7823f037eec0fbfdecadf3
+        uses: princelundgren/prince-gemini-pr-review-workflow/.github/actions/review@b8f7f69c2c1ca4acdc8fac825ad3cc71ac24adf8
         with:
           gemini-api-key: ${{ env.GEMINI_API_KEY }}
 
