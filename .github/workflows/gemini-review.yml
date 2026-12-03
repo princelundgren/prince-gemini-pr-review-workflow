@@ -1,7 +1,7 @@
-# Gemini reviews a person's pull request when the maintainer labels it gemini-review, and posts a
-# comment review whose first line is "## Gemini review of <head sha>"; the agent or person merging
-# reads it first. The job then takes the label off, so each review is one the maintainer asked for.
-# Callers run it on pull_request's labeled event, grant id-token: write and pass
+# Gemini reviews a person's pull request on every ready push (or when the maintainer labels it
+# gemini-review) and posts a comment review whose first line is "## Gemini review of <head sha>";
+# the agent or person merging reads it first. When triggered by the gemini-review label, the job
+# takes the label off afterwards. Callers run it on pull_request, grant id-token: write and pass
 # CI_SECRETS_AWS_ACCOUNT (README.md, "How to call").
 # The job reads the Gemini API key from the maintainer's AWS Parameter Store over GitHub OIDC, then
 # runs the review, the action in .github/actions/review/, on a GitHub-hosted runner.
@@ -17,17 +17,23 @@ permissions: {}
 
 jobs:
   gemini-review:
-    # Only the maintainer's gemini-review label starts a review: each one costs API credits, and the
-    # reader role trusts only runs the maintainer's account (id 4346800) started. A re-run keeps the
-    # original actor, so whoever re-runs it must be that actor too. A pull request from another
-    # repository gets no secrets, so its run could only fail. The author must be a person, so Gemini
-    # never reads the text of a pull request a bot opened, such as Dependabot's release notes;
-    # commits inside a person's pull request can come from anyone. A caller picks the trigger, so the
-    # event is checked here too.
+    # Only the maintainer's account (id 4346800) starts a review: each run makes a paid API call
+    # (callers that want lower spend can opt into types: [labeled] with gemini-review), and the
+    # reader role trusts only runs that account started. A re-run keeps the original actor, so
+    # whoever re-runs it must be that actor too. A pull request from another repository gets no
+    # secrets, so its run could only fail. The author must be a person, so Gemini never reads the
+    # text of a pull request a bot opened, such as Dependabot's release notes; commits inside a
+    # person's pull request can come from anyone. A caller picks the trigger, so the event and
+    # action are checked here too.
     if: >-
       github.event_name == 'pull_request'
-      && github.event.action == 'labeled'
-      && github.event.label.name == 'gemini-review'
+      && (
+        github.event.action == 'opened'
+        || github.event.action == 'synchronize'
+        || github.event.action == 'reopened'
+        || github.event.action == 'ready_for_review'
+        || (github.event.action == 'labeled' && github.event.label.name == 'gemini-review')
+      )
       && github.event.sender.id == 4346800
       && github.triggering_actor == github.actor
       && github.event.pull_request.state == 'open'
@@ -61,10 +67,11 @@ jobs:
         with:
           gemini-api-key: ${{ env.GEMINI_API_KEY }}
 
-      # Also after a failed or cancelled review, so the maintainer can label the pull request again.
-      # A label already off (taken off by hand, or a re-run) is not a failure.
+      # When triggered by the gemini-review label, take the label off afterwards (also after a
+      # failed or cancelled review) so the maintainer can label the pull request again. A label
+      # already off (taken off by hand, or a re-run) is not a failure.
       - name: Take the gemini-review label off
-        if: always()
+        if: always() && github.event.action == 'labeled'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}

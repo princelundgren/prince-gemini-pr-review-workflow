@@ -10,22 +10,26 @@ and posts one comment review.
 ## How to call
 
 Call the workflow from a pull request workflow of your own, granting `id-token: write` and passing
-`CI_SECRETS_AWS_ACCOUNT`. It reviews a pull request when the maintainer adds the `gemini-review`
-label, which the repository needs, then takes the label off; adding it again reviews the new head:
+`CI_SECRETS_AWS_ACCOUNT`. It reviews each ready pull request push from the maintainer (each run
+makes a paid Gemini API call). Callers that prefer cheaper opt-in reviews per pull request can
+create a `gemini-review` label and trigger on `types: [labeled]` instead, adding
+`github.event.label.name != 'gemini-review' ||` to the `concurrency.group` check so unrelated labels
+don't cancel an in-progress review (the workflow removes `gemini-review` after the run):
 
 ```yaml
 name: Gemini review
 
 on:
   pull_request:
-    types: [labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions: {}
 
-# Any other label, or this one from anyone but the maintainer, gets a group of its own, so it can't
-# cancel or hold back a review: the called job skips it.
+# An event from anyone but the maintainer gets a group of its own, so it can't cancel or hold back
+# a review: the called job skips it.
 concurrency:
-  group: gemini-review-${{ github.event.pull_request.number }}${{ (github.event.label.name != 'gemini-review' || github.event.sender.id != 4346800) && format('-{0}', github.run_id) || '' }}
+  group: gemini-review-${{ github.event.pull_request.number }}${{ github.event.sender.id != 4346800 && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
 
 jobs:
   review:
