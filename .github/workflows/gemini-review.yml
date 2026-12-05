@@ -1,10 +1,12 @@
-# Gemini reviews a person's pull request on every ready push (or when the maintainer labels it
-# gemini-review) and posts a comment review whose first line is "## Gemini review of <head sha>";
+# AI review of a person's pull request on every ready push (or when the maintainer labels it
+# gemini-review): posts a comment review whose first line is "## AI review of <head sha>"
+# (older runners: "## Gemini review of <head sha>");
 # the agent or person merging reads it first. When triggered by the gemini-review label, the job
 # takes the label off afterwards. Callers run it on pull_request, grant id-token: write and pass
 # CI_SECRETS_AWS_ACCOUNT (README.md, "How to call").
 # The job reads GEMINI_DISPATCH_TOKEN and GEMINI_DISPATCH_REPO from AWS Parameter Store over GitHub
-# OIDC and sends a repository_dispatch event (public-gemini-review) to an external review runner.
+# OIDC, sends a repository_dispatch event (public-gemini-review) to an external review runner, and
+# waits until the review for this head commit is posted on the pull request.
 name: Gemini review
 
 on:
@@ -42,8 +44,8 @@ jobs:
       && github.event.pull_request.user.type == 'User'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # Gemini's review is posted with this job's token, which can read the code and write to pull
-    # requests and nothing more. id-token lets the first step assume the reader role.
+    # This job's token polls the PR's reviews while waiting and removes the gemini-review label
+    # afterwards; id-token lets the first step assume the reader role.
     permissions:
       contents: read
       pull-requests: write
@@ -59,6 +61,18 @@ jobs:
           names: GEMINI_DISPATCH_TOKEN GEMINI_DISPATCH_REPO
           aws-region: eu-west-1
 
+      - name: Record latest review id before dispatch
+        id: before
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          review_ids=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews?per_page=100" --paginate --jq '.[].id')
+          max_id=$(printf '%s\n' "$review_ids" | sort -n | tail -n 1)
+          echo "max_id=${max_id:-0}" >> "$GITHUB_OUTPUT"
+
       - name: Dispatch the review
         shell: bash
         env:
@@ -67,12 +81,58 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
           jq -n \
             --arg repo "$GITHUB_REPOSITORY" \
             --argjson pr_number "$PR_NUMBER" \
             --arg head_sha "$HEAD_SHA" \
             '{event_type: "public-gemini-review", client_payload: {repo: $repo, pr_number: $pr_number, head_sha: $head_sha}}' \
             | gh api --method POST "repos/$DISPATCH_REPO/dispatches" --input -
+
+      - name: Wait for the review to be posted
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PREV_MAX_ID: ${{ steps.before.outputs.max_id }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 900 ))
+          while true; do
+            if ! result=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews?per_page=100" --paginate \
+              | jq -rs --arg sha "$HEAD_SHA" --argjson after "${PREV_MAX_ID:-0}" '
+                [ .[][]
+                  | select(.id > $after)
+                  | select(.user.id == 4346800)
+                  | select(.state == "COMMENTED" or .state == "APPROVED")
+                  | select((.body // "") | test("\\A## (AI|Gemini) review of " + $sha + "\\b"))
+                ] | last
+                | if . == null then ""
+                  elif ((.body // "") | test("(?m)^\\*\\*🔴 Critical Issues\\*\\*\\r?$"))
+                    and ((.body // "") | test("(?m)^\\*\\*✅ Checked\\*\\*\\r?$"))
+                  then "ok:\(.id)"
+                  else "fail:\(.id)"
+                  end'); then
+              echo "Warning: polling pull request reviews failed; retrying until deadline." >&2
+              result=""
+            fi
+            case "$result" in
+              ok:*)
+                echo "AI review posted (review ${result#ok:})."
+                exit 0
+                ;;
+              fail:*)
+                echo "AI review failed: failure notice posted (review ${result#fail:})." >&2
+                exit 1
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "Timed out waiting for AI review of $HEAD_SHA to be posted." >&2
+              exit 1
+            fi
+            sleep 15
+          done
 
       # When triggered by the gemini-review label, take the label off afterwards (also after a
       # failed or cancelled review) so the maintainer can label the pull request again. A label
