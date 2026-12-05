@@ -10,11 +10,10 @@ and posts one comment review.
 ## How to call
 
 Call the workflow from a pull request workflow of your own, granting `id-token: write` and passing
-`CI_SECRETS_AWS_ACCOUNT`. It reviews each ready pull request push from the maintainer. By default
-(`mode: dispatch`), it reads `GEMINI_DISPATCH_TOKEN` and `GEMINI_DISPATCH_REPO` from Parameter Store
-(`/ci/gemini`) and sends a `repository_dispatch` (`public-gemini-review`) event to an external
-review runner. Pass `with: { mode: api }` to run the review directly on the GitHub-hosted runner
-using `GEMINI_API_KEY` instead. Callers that prefer opt-in reviews per pull request can
+`CI_SECRETS_AWS_ACCOUNT`. It reviews each ready pull request push from the maintainer by reading
+`GEMINI_DISPATCH_TOKEN` and `GEMINI_DISPATCH_REPO` from Parameter Store (`/ci/gemini`) and sending
+a `repository_dispatch` (`public-gemini-review`) event to an external review runner. Callers that
+prefer opt-in reviews per pull request can
 create a `gemini-review` label and trigger on `types: [labeled]` instead, adding
 `github.event.label.name != 'gemini-review' ||` to the `concurrency.group` check so unrelated labels
 don't cancel an in-progress review (the workflow removes `gemini-review` after the run):
