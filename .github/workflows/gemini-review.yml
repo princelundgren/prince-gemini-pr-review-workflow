@@ -3,12 +3,22 @@
 # the agent or person merging reads it first. When triggered by the gemini-review label, the job
 # takes the label off afterwards. Callers run it on pull_request, grant id-token: write and pass
 # CI_SECRETS_AWS_ACCOUNT (README.md, "How to call").
-# The job reads the Gemini API key from the maintainer's AWS Parameter Store over GitHub OIDC, then
-# runs the review, the action in .github/actions/review/, on a GitHub-hosted runner.
+# In dispatch mode (default), the job reads GEMINI_DISPATCH_TOKEN and GEMINI_DISPATCH_REPO from AWS
+# Parameter Store over GitHub OIDC and sends a repository_dispatch event (public-gemini-review) to
+# an external review runner. In api mode, it reads GEMINI_API_KEY and runs .github/actions/review/
+# directly on a GitHub-hosted runner.
 name: Gemini review
 
 on:
   workflow_call:
+    inputs:
+      mode:
+        description: >-
+          dispatch (default): sends a repository_dispatch event to an external review runner
+          configured in Parameter Store (GEMINI_DISPATCH_TOKEN + GEMINI_DISPATCH_REPO).
+          api: calls the Gemini API directly on this runner using GEMINI_API_KEY.
+        type: string
+        default: dispatch
     secrets:
       CI_SECRETS_AWS_ACCOUNT:
         required: true
@@ -49,9 +59,46 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
+      - name: Validate mode
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+            dispatch|api) ;;
+            *) echo "::error::mode must be dispatch or api, not '$MODE'."; exit 1 ;;
+          esac
+
       # The role trusts named workflow refs, this file at refs/tags/v1 among them. The account comes
       # from a secret, so the log shows the role's ARN as ***.
+      - name: Read the dispatch configuration
+        if: ${{ inputs.mode == 'dispatch' }}
+        uses: princelundgren/prince-ssm-secrets-action@60358d8e4c956f98a90d981e983014b75513ce56 # v1.0.0
+        with:
+          role-arn: arn:aws:iam::${{ secrets.CI_SECRETS_AWS_ACCOUNT }}:role/pl-prod-ci-secrets-gemini-reader
+          path: /ci/gemini
+          names: GEMINI_DISPATCH_TOKEN GEMINI_DISPATCH_REPO
+          aws-region: eu-west-1
+
+      - name: Dispatch the review
+        if: ${{ inputs.mode == 'dispatch' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ env.GEMINI_DISPATCH_TOKEN }}
+          DISPATCH_REPO: ${{ env.GEMINI_DISPATCH_REPO }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          jq -n \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --argjson pr_number "$PR_NUMBER" \
+            --arg head_sha "$HEAD_SHA" \
+            '{event_type: "public-gemini-review", client_payload: {repo: $repo, pr_number: $pr_number, head_sha: $head_sha}}' \
+            | gh api --method POST "repos/$DISPATCH_REPO/dispatches" --input -
+
+      # Uses the same OIDC reader role as dispatch mode above.
       - name: Read the Gemini API key
+        if: ${{ inputs.mode == 'api' }}
         uses: princelundgren/prince-ssm-secrets-action@60358d8e4c956f98a90d981e983014b75513ce56 # v1.0.0
         with:
           role-arn: arn:aws:iam::${{ secrets.CI_SECRETS_AWS_ACCOUNT }}:role/pl-prod-ci-secrets-gemini-reader
@@ -63,6 +110,7 @@ jobs:
       # path would point into it. A change to the action lands first and a second commit moves the
       # pin to it.
       - name: Review the pull request
+        if: ${{ inputs.mode == 'api' }}
         uses: princelundgren/prince-gemini-pr-review-workflow/.github/actions/review@3c599253c1895848c6463b4315f1b65b6f83032e
         with:
           gemini-api-key: ${{ env.GEMINI_API_KEY }}
