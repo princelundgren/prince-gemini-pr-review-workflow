@@ -226,7 +226,7 @@ jobs:
             const models = ["gemini-4-neon-high", "claude-opus-5-5-medium"];
             models.forEach((model, i) => {
               const idx = String(i + 1);
-              const seen = JSON.parse(fs.readFileSync(join(temp, "records", `${model}.json`), "utf8"));
+              const seen = JSON.parse(fs.readFileSync(join(temp, "records", model + ".json"), "utf8"));
               assert.deepEqual(seen.env, { PATH: "/usr/bin:/bin", HOME: join(temp, "gemini-home", idx), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
               assert.deepEqual(seen.args, ["--agent", "gemini-review", "--model", model, "--print-timeout", "15m",
                 "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json",
