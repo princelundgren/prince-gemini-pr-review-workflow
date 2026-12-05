@@ -285,29 +285,32 @@ runs:
         fi
 
         IFS=',' read -r -a raw_models <<< "$MODELS"
-        models=()
+        model_list=()
         for m in "${raw_models[@]}"; do
           m=$(printf '%s' "$m" | tr -d '[:space:]')
-          [ -n "$m" ] && models+=("$m")
+          [ -n "$m" ] && model_list+=("$m")
         done
-        if [ "${#models[@]}" -eq 0 ]; then
+        if [ "${#model_list[@]}" -eq 0 ]; then
           echo "No models were configured for the review." > "$dir/call-failure.txt"
           exit 1
         fi
 
         pids=()
         idx=0
-        for model in "${models[@]}"; do
+        for model in "${model_list[@]}"; do
           idx=$((idx + 1))
           m_home="$home_base/$idx"
           m_work="$work_base/$idx"
           m_dir="$dir/models/$idx"
-          mkdir -p "$m_home/Library" "$m_work" "$m_dir"
-          ln -s "$HOME/Library/Keychains" "$m_home/Library/Keychains"
-          AGY_HOME="$m_home" SYSTEM_FILE="$dir/system.md" MATERIAL_FILE="$dir/material.md" \
-            MESSAGE_FILE="$m_dir/message.jsonl" SCHEMA_FILE="$m_dir/answer-schema.json" \
-            node "$GITHUB_ACTION_PATH/agy.mjs" prepare
           (
+            mkdir -p "$m_home/Library" "$m_work" "$m_dir"
+            ln -s "$HOME/Library/Keychains" "$m_home/Library/Keychains"
+            if ! AGY_HOME="$m_home" SYSTEM_FILE="$dir/system.md" MATERIAL_FILE="$dir/material.md" \
+              MESSAGE_FILE="$m_dir/message.jsonl" SCHEMA_FILE="$m_dir/answer-schema.json" \
+              node "$GITHUB_ACTION_PATH/agy.mjs" prepare; then
+              echo "agy prepare failed for this model." > "$m_dir/call-failure.txt"
+              exit 0
+            fi
             status=0
             (cd "$m_work" && env -i PATH=/usr/bin:/bin HOME="$m_home" AGY_CLI_DISABLE_AUTO_UPDATE=true "$agy" \
               --agent gemini-review --model "$model" --print-timeout 15m --disable-slash-commands \
@@ -325,15 +328,16 @@ runs:
 
         node -e '
           const { writeFileSync } = require("node:fs");
+          const { join } = require("node:path");
           const dir = process.argv[1];
           const models = process.argv.slice(2);
           const specs = models.map((model, i) => ({
             model,
-            responseFile: `${dir}/models/${i + 1}/response.txt`,
-            failureFile: `${dir}/models/${i + 1}/call-failure.txt`,
+            responseFile: join(dir, "models", String(i + 1), "response.txt"),
+            failureFile: join(dir, "models", String(i + 1), "call-failure.txt"),
           }));
-          writeFileSync(`${dir}/merge-input.json`, JSON.stringify(specs));
-        ' "$dir" "${models[@]}"
+          writeFileSync(join(dir, "merge-input.json"), JSON.stringify(specs));
+        ' "$dir" "${model_list[@]}"
         MERGE_INPUT="$dir/merge-input.json" \
           RESPONSE_FILE="$dir/response.txt" \
           FAILURE_FILE="$dir/call-failure.txt" \

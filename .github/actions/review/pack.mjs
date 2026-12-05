@@ -95,6 +95,7 @@ async function walkRegularFiles(root, maxDepth = 8, maxFiles = MAX_SCAN_FILES) {
     for (const entry of entries) {
       if (found.length >= maxFiles) return;
       if (IGNORED_DIRS.has(entry)) continue;
+      if (entry.startsWith(".") && entry !== ".github") continue;
       const next = rel ? `${rel}/${entry}` : entry;
       let stats;
       try {

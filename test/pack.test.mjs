@@ -357,6 +357,7 @@ test("packs untouched sibling test, governing spec, and symbol callers without d
   await put(checkout, "src/retry.js", "export function retryRequest(url) { return url; }\n");
   await put(checkout, "src/retry.test.js", "import { retryRequest } from './retry.js';\n");
   await put(checkout, "src/client.js", "const out = retryRequest('/health');\n");
+  await put(checkout, ".env", "SECRET=retryRequest\n");
   await put(checkout, "docs/specs/retry-design.md", "---\ngoverns:\n  - src/retry.js\n---\n# Retry spec\n");
 
   const diff = [
@@ -377,4 +378,5 @@ test("packs untouched sibling test, governing spec, and symbol callers without d
   assert.match(doc, /=== related test: src\/retry\.test\.js ===/);
   assert.match(doc, /=== spec: docs\/specs\/retry-design\.md ===/);
   assert.match(doc, /src\/client\.js:1: const out = retryRequest\('\/health'\);/);
+  assert.doesNotMatch(doc, /SECRET=retryRequest/);
 });

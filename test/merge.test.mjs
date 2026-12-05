@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { formatModelsLine, mergeOutcomes, runCli, shortModelLabel } from "../.github/actions/review/merge.mjs";
 
+/** @param {{ summary?: Partial<import("../.github/actions/review/contract.mjs").Answer["summary"]>, findings?: import("../.github/actions/review/contract.mjs").Finding[] }} [overrides] */
 const baseAnswer = (overrides = {}) => ({
   summary: { critical: "None.", suggestions: "None.", nits: "None.", checked: "Read the diff.", ...overrides.summary },
   findings: overrides.findings ?? [],
