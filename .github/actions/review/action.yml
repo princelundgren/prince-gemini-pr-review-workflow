@@ -2,15 +2,18 @@
 # tools or Antigravity CLI, where any tool call fails the run, and posts one COMMENT review whose body
 # starts "## Gemini review of <head sha>". The calling job owns the runner, the token's permissions, the timeout (over the call's
 # own 15 minutes) and the rest of the gate.
-name: Gemini review
-description: Gemini reviews the pull request from the attached material and posts one comment review.
+name: AI review
+description: Reviews a pull request in parallel across configured Antigravity models and posts one combined comment review.
 inputs:
   call:
     description: >-
-      api, the Gemini API with gemini-api-key; or antigravity, Antigravity CLI (agy) on the
-      subscription it is signed in to, for a private repository on a self-hosted macOS runner whose
-      user has signed agy in.
-    default: api
+      antigravity (default), Antigravity CLI (agy) on the subscription it is signed in to, for a
+      private repository on a self-hosted macOS runner whose user has signed agy in; or api.
+    default: antigravity
+  models:
+    description: >-
+      Comma-separated Antigravity model IDs to run in parallel and merge into one review.
+    default: gemini-4-neon-high,claude-opus-5-5-medium
   gemini-api-key:
     description: The Gemini API key, for the api call.
     default: ''
@@ -142,7 +145,7 @@ runs:
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate \
           --jq '.[].filename | @json' > "$DIR/changed-paths.jsonl"
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --paginate \
-          --jq '.[] | select(.user.login == "github-actions[bot]" and (.body // "" | startswith("## Gemini review"))) | .body | @json' \
+          --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "" | startswith("## AI review")) or (.body // "" | startswith("## Gemini review")))) | .body | @json' \
           > "$DIR/earlier-reviews.jsonl"
         # The checkout and the review's label are the event's commit, but the fetches above are
         # live: after a push, this run stops without an error and the newer head gets a review of
@@ -259,35 +262,87 @@ runs:
     # is linked to the user's. env -i leaves the job's token and whatever GITHUB_ENV set out of agy's
     # process, and the empty working directory gives it no workspace files to load. Homebrew's agy
     # wrapper sets AGY_CLI_DISABLE_AUTO_UPDATE, so it is passed here for an agy installed otherwise.
-    - name: Ask Gemini through Antigravity
+    - name: Ask models through Antigravity
       id: ask-agy
       if: ${{ inputs.call == 'antigravity' && steps.pack.outputs.head-moved != 'true' }}
       continue-on-error: true
       shell: bash
+      env:
+        MODELS: ${{ inputs.models }}
       run: |
         dir="$RUNNER_TEMP/gemini"
-        home="$RUNNER_TEMP/gemini-home"
-        work="$RUNNER_TEMP/gemini-work"
+        home_base="$RUNNER_TEMP/gemini-home"
+        work_base="$RUNNER_TEMP/gemini-work"
         agy=$(command -v agy) || { echo "agy is not installed on this runner." > "$dir/call-failure.txt"; echo "::error::agy is not installed on this runner."; exit 1; }
         [ -d "$HOME/Library/Keychains" ] || { echo "The runner's user has no login keychain for agy's sign-in." > "$dir/call-failure.txt"; echo "::error::$HOME/Library/Keychains is missing."; exit 1; }
-        rm -rf "$home" "$work"
-        mkdir -p "$home/Library" "$work"
+        rm -rf "$home_base" "$work_base" "$dir/models"
+        mkdir -p "$home_base" "$work_base" "$dir/models"
         # agy loads .agents/, AGENTS.md and GEMINI.md from every folder up to the repository's root.
-        if git -C "$work" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if git -C "$work_base" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
           echo "The runner's temporary folder is inside a git repository, whose agent files agy would load." > "$dir/call-failure.txt"
-          echo "::error::$work is inside a git work tree; install the runner outside any repository."
+          echo "::error::$work_base is inside a git work tree; install the runner outside any repository."
           exit 1
         fi
-        ln -s "$HOME/Library/Keychains" "$home/Library/Keychains"
-        AGY_HOME="$home" SYSTEM_FILE="$dir/system.md" MATERIAL_FILE="$dir/material.md" MESSAGE_FILE="$dir/message.jsonl" \
-          SCHEMA_FILE="$dir/answer-schema.json" node "$GITHUB_ACTION_PATH/agy.mjs" prepare
-        status=0
-        (cd "$work" && env -i PATH=/usr/bin:/bin HOME="$home" AGY_CLI_DISABLE_AUTO_UPDATE=true "$agy" \
-          --agent gemini-review --model gemini-4-neon-high --print-timeout 15m --disable-slash-commands \
-          --input-format stream-json --output-format stream-json --json-schema "$dir/answer-schema.json" \
-          < "$dir/message.jsonl" > "$dir/stream.jsonl") || status=$?
-        STREAM_FILE="$dir/stream.jsonl" AGY_EXIT_STATUS="$status" RESPONSE_FILE="$dir/response.txt" FAILURE_FILE="$dir/call-failure.txt" \
-          node "$GITHUB_ACTION_PATH/agy.mjs" read
+
+        IFS=',' read -r -a raw_models <<< "$MODELS"
+        model_list=()
+        for m in "${raw_models[@]}"; do
+          m=$(printf '%s' "$m" | tr -d '[:space:]')
+          [ -n "$m" ] && model_list+=("$m")
+        done
+        if [ "${#model_list[@]}" -eq 0 ]; then
+          echo "No models were configured for the review." > "$dir/call-failure.txt"
+          exit 1
+        fi
+
+        pids=()
+        idx=0
+        for model in "${model_list[@]}"; do
+          idx=$((idx + 1))
+          m_home="$home_base/$idx"
+          m_work="$work_base/$idx"
+          m_dir="$dir/models/$idx"
+          (
+            mkdir -p "$m_home/Library" "$m_work" "$m_dir"
+            ln -s "$HOME/Library/Keychains" "$m_home/Library/Keychains"
+            if ! AGY_HOME="$m_home" SYSTEM_FILE="$dir/system.md" MATERIAL_FILE="$dir/material.md" \
+              MESSAGE_FILE="$m_dir/message.jsonl" SCHEMA_FILE="$m_dir/answer-schema.json" \
+              node "$GITHUB_ACTION_PATH/agy.mjs" prepare; then
+              echo "agy prepare failed for this model." > "$m_dir/call-failure.txt"
+              exit 0
+            fi
+            status=0
+            (cd "$m_work" && env -i PATH=/usr/bin:/bin HOME="$m_home" AGY_CLI_DISABLE_AUTO_UPDATE=true "$agy" \
+              --agent gemini-review --model "$model" --print-timeout 15m --disable-slash-commands \
+              --input-format stream-json --output-format stream-json --json-schema "$m_dir/answer-schema.json" \
+              < "$m_dir/message.jsonl" > "$m_dir/stream.jsonl") || status=$?
+            STREAM_FILE="$m_dir/stream.jsonl" AGY_EXIT_STATUS="$status" \
+              RESPONSE_FILE="$m_dir/response.txt" FAILURE_FILE="$m_dir/call-failure.txt" \
+              node "$GITHUB_ACTION_PATH/agy.mjs" read || true
+          ) &
+          pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do
+          wait "$pid" || true
+        done
+
+        node -e '
+          const { writeFileSync } = require("node:fs");
+          const { join } = require("node:path");
+          const dir = process.argv[1];
+          const models = process.argv.slice(2);
+          const specs = models.map((model, i) => ({
+            model,
+            responseFile: join(dir, "models", String(i + 1), "response.txt"),
+            failureFile: join(dir, "models", String(i + 1), "call-failure.txt"),
+          }));
+          writeFileSync(join(dir, "merge-input.json"), JSON.stringify(specs));
+        ' "$dir" "${model_list[@]}"
+        MERGE_INPUT="$dir/merge-input.json" \
+          RESPONSE_FILE="$dir/response.txt" \
+          FAILURE_FILE="$dir/call-failure.txt" \
+          MODELS_LINE_FILE="$dir/models-line.txt" \
+          node "$GITHUB_ACTION_PATH/merge.mjs"
 
     # Not after a cancel: the run that replaced it reviews in its place, or a new label does.
     - name: Post the review
@@ -304,6 +359,10 @@ runs:
         AGY_OUTCOME: ${{ steps.ask-agy.outcome }}
         GEMINI_EXIT_STATUS: ${{ steps.ask.outputs.status }}
       run: |
+        if [ -s "$RUNNER_TEMP/gemini/models-line.txt" ]; then
+          MODELS_LINE=$(cat "$RUNNER_TEMP/gemini/models-line.txt")
+          export MODELS_LINE
+        fi
         if [ "$PACK_OUTCOME" != success ]; then
           export EARLIER_FAILURE="The material could not be packed; the job log says why."
         elif [ "$PROMPT_OUTCOME" != success ]; then

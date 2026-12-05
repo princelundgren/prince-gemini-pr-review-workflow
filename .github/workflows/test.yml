@@ -183,22 +183,29 @@ jobs:
           mkdir -p "$temp/bin" "$temp/gemini" "$user_home/Library/Keychains"
           {
             echo "#!$(command -v node)"
-            echo "const record = '$temp/agy-record.json';"
+            echo "const recordDir = '$temp/records';"
             cat <<'STUB'
           const fs = require("node:fs");
           const path = require("node:path");
+          fs.mkdirSync(recordDir, { recursive: true });
           const list = (dir, prefix = "") => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
             entry.isDirectory() ? list(path.join(dir, entry.name), `${prefix}${entry.name}/`) : [`${prefix}${entry.name}`]);
+          const args = process.argv.slice(2);
+          const model = args[args.indexOf("--model") + 1];
           const home = process.env.HOME;
-          fs.writeFileSync(record, JSON.stringify({
-            env: process.env, args: process.argv.slice(2), cwd: process.cwd(), stdin: fs.readFileSync(0, "utf8"),
+          fs.writeFileSync(path.join(recordDir, `${model}.json`), JSON.stringify({
+            env: process.env, args, cwd: process.cwd(), stdin: fs.readFileSync(0, "utf8"),
             home: list(home).sort(), keychains: fs.readlinkSync(path.join(home, "Library/Keychains")),
           }));
+          const answer = {
+            summary: { critical: "None.", suggestions: "None.", nits: "None.", checked: `Checked by ${model}.` },
+            findings: [{ severity: "🟡", path: "src/a.js", line: 10, side: "RIGHT", body: `Finding from ${model}.` }],
+          };
           const events = [
             { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
             { event: "step_update", step_update: { step_type: "agent_response" } },
             { event: "step_update", step_update: { step_type: "finish" } },
-            { event: "result", result: { status: "SUCCESS", response: "free text", structured_output: { answer: "the answer" } } },
+            { event: "result", result: { status: "SUCCESS", response: "free text", structured_output: answer } },
           ];
           process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
           STUB
@@ -207,7 +214,7 @@ jobs:
           echo "the system prompt" > "$temp/gemini/system.md"
           echo "the material" > "$temp/gemini/material.md"
 
-          PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+          MODELS="gemini-4-neon-high,claude-opus-5-5-medium" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
             bash -eo pipefail "$script"
           [ ! -e "$temp/gemini/call-failure.txt" ] || { echo "::error::The call failed: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
           node -e '
@@ -215,25 +222,32 @@ jobs:
             const fs = require("node:fs");
             const { join } = require("node:path");
             const [temp, userHome] = process.argv.slice(1);
-            const seen = JSON.parse(fs.readFileSync(join(temp, "agy-record.json"), "utf8"));
-            assert.deepEqual(seen.env, { PATH: "/usr/bin:/bin", HOME: join(temp, "gemini-home"), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
-            assert.deepEqual(seen.args, ["--agent", "gemini-review", "--model", "gemini-4-neon-high", "--print-timeout", "15m",
-              "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json",
-              "--json-schema", join(temp, "gemini/answer-schema.json")]);
             const requestBody = JSON.parse(fs.readFileSync(".github/actions/review/request-body.json", "utf8"));
-            assert.deepEqual(JSON.parse(fs.readFileSync(join(temp, "gemini/answer-schema.json"), "utf8")), requestBody.response_format.schema);
-            assert.equal(seen.cwd, join(temp, "gemini-work"));
-            assert.deepEqual(seen.home, [".gemini/antigravity-cli/settings.json", ".gemini/config/agents/gemini-review.md", "Library/Keychains"]);
-            assert.equal(seen.keychains, join(userHome, "Library/Keychains"));
-            assert.equal(seen.stdin, JSON.stringify({ event: "user", message: { content: "the material\n" } }) + "\n");
-            assert.equal(fs.readFileSync(join(temp, "gemini/response.txt"), "utf8"), JSON.stringify({ answer: "the answer" }));
+            const models = ["gemini-4-neon-high", "claude-opus-5-5-medium"];
+            models.forEach((model, i) => {
+              const idx = String(i + 1);
+              const seen = JSON.parse(fs.readFileSync(join(temp, "records", model + ".json"), "utf8"));
+              assert.deepEqual(seen.env, { PATH: "/usr/bin:/bin", HOME: join(temp, "gemini-home", idx), AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
+              assert.deepEqual(seen.args, ["--agent", "gemini-review", "--model", model, "--print-timeout", "15m",
+                "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json",
+                "--json-schema", join(temp, "gemini/models", idx, "answer-schema.json")]);
+              assert.deepEqual(JSON.parse(fs.readFileSync(join(temp, "gemini/models", idx, "answer-schema.json"), "utf8")), requestBody.response_format.schema);
+              assert.equal(seen.cwd, join(temp, "gemini-work", idx));
+              assert.deepEqual(seen.home, [".gemini/antigravity-cli/settings.json", ".gemini/config/agents/gemini-review.md", "Library/Keychains"]);
+              assert.equal(seen.keychains, join(userHome, "Library/Keychains"));
+              assert.equal(seen.stdin, JSON.stringify({ event: "user", message: { content: "the material\n" } }) + "\n");
+            });
+            const merged = JSON.parse(fs.readFileSync(join(temp, "gemini/response.txt"), "utf8"));
+            assert.equal(merged.findings.length, 1);
+            assert.match(merged.findings[0].body, /^\[Both\]/);
+            assert.equal(fs.readFileSync(join(temp, "gemini/models-line.txt"), "utf8"), "*Models: gemini-4-neon-high, claude-opus-5-5-medium*");
           ' "$temp" "$user_home"
 
           inside=$(realpath "$(mktemp -d)")
           git init -q "$inside"
           mkdir -p "$inside/gemini"
           cp "$temp/gemini/system.md" "$temp/gemini/material.md" "$inside/gemini/"
-          if PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$inside" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+          if MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$inside" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
             bash -eo pipefail "$script"; then
             echo "::error::A temporary folder inside a git repository passed."
             exit 1
