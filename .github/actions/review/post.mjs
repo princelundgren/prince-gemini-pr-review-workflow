@@ -26,7 +26,7 @@ const geminiFailure = (status) => {
 };
 
 /** @param {string} sha */
-const heading = (sha) => `## Gemini review of ${sha}`;
+const heading = (sha) => `## AI review of ${sha}`;
 
 /**
  * Model text with a zero-width space after every `@`, after the `#` of a number, after the `-` of
@@ -85,14 +85,15 @@ function section(title, summary, findings) {
  * The review's body: the four Output Format sections, findings that could not be inline comments, and what Gemini did not see.
  * Neutralised as a whole, since how a finding's path pairs up with the text around it is decided by the whole
  * text, then cut to GitHub's 65,536-character limit.
- * @param {{ sha: string, answer: Answer, inBody: Finding[], dropped: string[], diffCut: boolean }} input
+ * @param {{ sha: string, modelsLine?: string, answer: Answer, inBody: Finding[], dropped: string[], diffCut: boolean }} input
  * @returns {string}
  */
-export function reviewBody({ sha, answer, inBody, dropped, diffCut }) {
+export function reviewBody({ sha, modelsLine, answer, inBody, dropped, diffCut }) {
   const { summary } = answer;
   const bySeverity = (/** @type {string} */ severity) => inBody.filter((finding) => finding.severity === severity);
   const blocks = [
     heading(sha),
+    ...(modelsLine ? [modelsLine] : []),
     section("🔴 Critical Issues", summary.critical, bySeverity("🔴")),
     section("🟡 Suggestions", summary.suggestions, bySeverity("🟡")),
     section("🔵 Nits", summary.nits, bySeverity("🔵")),
@@ -114,10 +115,11 @@ export function reviewBody({ sha, answer, inBody, dropped, diffCut }) {
  * @param {string} sha
  * @param {string} reason
  * @param {string} raw
+ * @param {string} [modelsLine]
  * @returns {string}
  */
-export function failureBody(sha, reason, raw) {
-  const lines = [heading(sha), "", reason];
+export function failureBody(sha, reason, raw, modelsLine) {
+  const lines = [heading(sha), ...(modelsLine ? ["", modelsLine] : []), "", reason];
   if (raw !== "") {
     const longestRun = longestBacktickRun(raw);
     const fence = "`".repeat(Math.max(3, longestRun + 1));
@@ -152,10 +154,10 @@ async function readIfPresent(path) {
  * `earlierFailure`, when set, is the action's own account of what kept Gemini from answering, and is posted as the failure instead.
  * `geminiExitStatus`, when set and not 0, is the exit status of the failed gemini-api call; the notice names it
  * and leaves the error itself to the job log, where secrets are masked.
- * @param {{ repo: string, pr: number, sha: string, responseFile: string, diffFile: string, packReport: string, token: string, earlierFailure?: string, geminiExitStatus?: number, fetch?: typeof fetch }} input
+ * @param {{ repo: string, pr: number, sha: string, responseFile: string, diffFile: string, packReport: string, token: string, modelsLine?: string, earlierFailure?: string, geminiExitStatus?: number, fetch?: typeof fetch }} input
  * @returns {Promise<void>}
  */
-export async function post({ repo, pr, sha, responseFile, diffFile, packReport, token, earlierFailure, geminiExitStatus, fetch: fetchImpl = fetch }) {
+export async function post({ repo, pr, sha, responseFile, diffFile, packReport, token, modelsLine, earlierFailure, geminiExitStatus, fetch: fetchImpl = fetch }) {
   /** @param {{ body: string, comments: object[], commit_id?: string }} review @returns {Promise<number>} the HTTP status, 0 when the request never got one */
   async function submit(review) {
     try {
@@ -179,7 +181,7 @@ export async function post({ repo, pr, sha, responseFile, diffFile, packReport, 
   // No commit_id: GitHub refuses one whose commit is gone after a force-push, and the notice must still land.
   /** @param {string} reason @param {string} raw */
   async function postFailure(reason, raw) {
-    const status = await submit({ body: failureBody(sha, reason, raw), comments: [] });
+    const status = await submit({ body: failureBody(sha, reason, raw, modelsLine), comments: [] });
     console.log(`Posted the failure notice (HTTP ${status}).`);
     if (status < 200 || status >= 300) console.log(`::warning::Could not post the failure notice (HTTP ${status}).`);
   }
@@ -193,13 +195,13 @@ export async function post({ repo, pr, sha, responseFile, diffFile, packReport, 
   } catch {
     return postFailure("The answer file could not be read.", "");
   }
-  if (raw === "") return postFailure("Gemini gave no answer.", "");
+  if (raw === "") return postFailure("No review answer was produced.", "");
   const read = readAnswer(raw);
-  if (!read.ok) return postFailure(`Gemini's answer could not be read: ${read.reason}.`, raw);
+  if (!read.ok) return postFailure(`The review answer could not be read: ${read.reason}.`, raw);
 
   /** @type {{ dropped: string[], diffCut: boolean }} */
   let report;
-  // Not posting the findings without the pack report: its "Not seen" list shows what Gemini did not see.
+  // Not posting the findings without the pack report: its "Not seen" list shows what the reviewer did not see.
   try {
     report = JSON.parse(await readFile(packReport, "utf8"));
     if (!isPackReport(report)) throw new Error("wrong shape");
@@ -218,10 +220,10 @@ export async function post({ repo, pr, sha, responseFile, diffFile, packReport, 
   const { inline, inBody } = placeFindings(answer.findings, parseDiff(diff));
   const comments = inline.map(({ path, line, side, severity, body }) => ({ path, line, side, body: neutralise(`${severity} ${body}`) }));
 
-  const status = await submit({ commit_id: sha, body: reviewBody({ sha, answer, inBody, dropped, diffCut }), comments });
+  const status = await submit({ commit_id: sha, body: reviewBody({ sha, modelsLine, answer, inBody, dropped, diffCut }), comments });
   if (status >= 200 && status < 300) return console.log(`Posted the review (HTTP ${status}).`);
   if (status === 422 && comments.length > 0) {
-    const retried = await submit({ commit_id: sha, body: reviewBody({ sha, answer, inBody: answer.findings, dropped, diffCut }), comments: [] });
+    const retried = await submit({ commit_id: sha, body: reviewBody({ sha, modelsLine, answer, inBody: answer.findings, dropped, diffCut }), comments: [] });
     console.log(`Retried without inline comments (HTTP ${retried}).`);
     if (retried >= 200 && retried < 300) return;
     return postFailure(`Posting the review failed (HTTP ${retried}).`, "");
@@ -245,6 +247,7 @@ export function readEnv(env) {
   const geminiExitStatus = Number.parseInt(env.GEMINI_EXIT_STATUS ?? "", 10);
   return {
     repo, pr: Number(pr), sha, responseFile, diffFile, packReport, token,
+    modelsLine: env.MODELS_LINE || undefined,
     earlierFailure: env.EARLIER_FAILURE,
     geminiExitStatus: Number.isNaN(geminiExitStatus) ? undefined : geminiExitStatus,
   };

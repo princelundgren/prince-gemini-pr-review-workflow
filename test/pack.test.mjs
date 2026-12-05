@@ -352,3 +352,29 @@ test("the CLI reads the arguments file, writes the report and exits non-zero on 
     return true;
   });
 });
+
+test("packs untouched sibling test, governing spec, and symbol callers without displacing changed files", async () => {
+  await put(checkout, "src/retry.js", "export function retryRequest(url) { return url; }\n");
+  await put(checkout, "src/retry.test.js", "import { retryRequest } from './retry.js';\n");
+  await put(checkout, "src/client.js", "const out = retryRequest('/health');\n");
+  await put(checkout, "docs/specs/retry-design.md", "---\ngoverns:\n  - src/retry.js\n---\n# Retry spec\n");
+
+  const diff = [
+    "diff --git a/src/retry.js b/src/retry.js",
+    "--- a/src/retry.js",
+    "+++ b/src/retry.js",
+    "@@ -1 +1 @@",
+    "-export function retryRequest(url) { return null; }",
+    "+export function retryRequest(url) { return url; }",
+    "",
+  ].join("\n");
+
+  const result = await run({ changedPaths: ["src/retry.js"], pr: { ...prText, diff } });
+  assert.ok(result.included.includes("related test: src/retry.test.js"));
+  assert.ok(result.included.includes("spec: docs/specs/retry-design.md"));
+  assert.ok(result.included.includes("references: callers and usages"));
+  const doc = await readFile(outFile, "utf8");
+  assert.match(doc, /=== related test: src\/retry\.test\.js ===/);
+  assert.match(doc, /=== spec: docs\/specs\/retry-design\.md ===/);
+  assert.match(doc, /src\/client\.js:1: const out = retryRequest\('\/health'\);/);
+});

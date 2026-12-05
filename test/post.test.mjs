@@ -92,17 +92,17 @@ test("post posts a failure body with the raw text capped at 4000 for an invalid 
   const { body, comments } = calls[0].payload;
   assert.equal(calls[0].payload.event, "COMMENT");
   assert.deepEqual(comments, []);
-  assert.match(body, /^## Gemini review of abc1234def/);
+  assert.match(body, /^## AI review of abc1234def/);
   assert.match(body, /x{4000}\n`{3}/);
   assert.doesNotMatch(body, /x{4001}/);
-  assert.match(body, /\n\nGemini's answer could not be read: .+\n/);
+  assert.match(body, /\n\nThe review answer could not be read: .+\n/);
 });
 
 test("a failure notice has no commit_id, so it lands even when the reviewed commit is gone; the review and its retry keep it", async () => {
   const failure = stubFetch([200]);
   await post({ ...args, ...(await files("not json")), fetch: failure.stub });
   assert.ok(!("commit_id" in failure.calls[0].payload));
-  assert.match(failure.calls[0].payload.body, /^## Gemini review of abc1234def\n/);
+  assert.match(failure.calls[0].payload.body, /^## AI review of abc1234def\n/);
 
   const review = stubFetch([422, 200]);
   await post({ ...args, ...(await files(answerText([inlineFinding]))), fetch: review.stub });
@@ -113,7 +113,7 @@ test("a failure notice has no commit_id, so it lands even when the reviewed comm
 test("post reports a missing response file as no answer", async () => {
   const { stub, calls } = stubFetch([200]);
   await post({ ...args, ...(await files(undefined)), fetch: stub });
-  assert.match(calls[0].payload.body, /Gemini gave no answer\./);
+  assert.match(calls[0].payload.body, /No review answer was produced\./);
 });
 
 test("post posts a failure notice when the response file cannot be read", async () => {
@@ -128,7 +128,7 @@ test("post posts a failure notice when the response file cannot be read", async 
 test("post reports an empty response file as no answer", async () => {
   const { stub, calls } = stubFetch([200]);
   await post({ ...args, ...(await files("  \n")), fetch: stub });
-  assert.match(calls[0].payload.body, /Gemini gave no answer\./);
+  assert.match(calls[0].payload.body, /No review answer was produced\./);
 });
 
 test("post posts the earlier step's failure instead of the response when one is given", async () => {
@@ -136,7 +136,7 @@ test("post posts the earlier step's failure instead of the response when one is 
   await post({ ...args, ...(await files(answerText([inlineFinding]))), earlierFailure: "gemini-api could not be installed", fetch: stub });
 
   assert.equal(calls.length, 1);
-  assert.match(calls[0].payload.body, /^## Gemini review of abc1234def\n\ngemini-api could not be installed$/);
+  assert.match(calls[0].payload.body, /^## AI review of abc1234def\n\ngemini-api could not be installed$/);
   assert.deepEqual(calls[0].payload.comments, []);
 });
 
@@ -152,7 +152,7 @@ test("post names a failed gemini-api call's exit status and what it means, not t
     const { stub, calls } = stubFetch([200]);
     await post({ ...args, ...(await files(answerText([inlineFinding]))), geminiExitStatus, fetch: stub });
     assert.equal(calls.length, 1);
-    assert.match(calls[0].payload.body, /^## Gemini review of abc1234def\n\n/);
+    assert.match(calls[0].payload.body, /^## AI review of abc1234def\n\n/);
     assert.ok(calls[0].payload.body.endsWith(`\n\n${expected}`), calls[0].payload.body);
     assert.deepEqual(calls[0].payload.comments, []);
   }
@@ -250,7 +250,7 @@ test("failureBody neutralises mentions and issue references in the reason and th
 test("a finding path can't pair with a backtick that ends the finding before it", () => {
   const findings = [{ ...outsideFinding, body: "ends with a backtick `" }, { ...outsideFinding, path: "@octocat", body: "next" }];
   const body = reviewBody({ sha, answer: { summary, findings: [] }, inBody: findings, dropped: [], diffCut: false });
-  assert.ok(body.startsWith("## Gemini review of abc1234def"));
+  assert.ok(body.startsWith("## AI review of abc1234def"));
   assert.ok(body.includes(`\n\`@${Z}octocat:9\` — 🔴 next`), body);
   assert.doesNotMatch(body, /@(?!\u200b)/);
 });
@@ -300,7 +300,7 @@ test("reviewBody lists the four sections, body findings under their severity and
     dropped: ["big.bin: over the size limit"],
     diffCut: true,
   });
-  assert.ok(body.startsWith("## Gemini review of abc1234def"));
+  assert.ok(body.startsWith("## AI review of abc1234def"));
   assert.match(body, /\*\*🔴 Critical Issues\*\*\n`other\.txt:9` — 🔴 Unchecked input\./);
   assert.match(body, /\*\*🟡 Suggestions\*\*\nConsider a rename\./);
   assert.match(body, /\*\*🔵 Nits\*\*\nNone\./);
@@ -365,7 +365,7 @@ test("reviewBody does not split a surrogate pair at the cut", () => {
 
 test("failureBody handles a raw answer with 300,000 backtick runs", () => {
   const body = failureBody(sha, "failed", "`a".repeat(300000));
-  assert.ok(body.startsWith("## Gemini review of abc1234def"));
+  assert.ok(body.startsWith("## AI review of abc1234def"));
 });
 
 test("a finding path with 300,000 backtick runs still makes a body", () => {
@@ -389,7 +389,7 @@ const requiredEnv = {
 test("readEnv maps the action's variables to post's arguments", () => {
   assert.deepEqual(readEnv(requiredEnv), {
     repo: "o/r", pr: 12, sha: "abc1234", responseFile: "/r.txt", diffFile: "/d.txt", packReport: "/p.json", token: "t",
-    earlierFailure: undefined, geminiExitStatus: undefined,
+    modelsLine: undefined, earlierFailure: undefined, geminiExitStatus: undefined,
   });
 });
 
@@ -408,4 +408,15 @@ test("readEnv names a missing required variable", () => {
     const env = Object.fromEntries(Object.entries(requiredEnv).filter(([key]) => key !== name));
     assert.throws(() => readEnv(env), { message: `${name} is not set` });
   }
+});
+
+test("reviewBody and failureBody include modelsLine directly under the heading when set", () => {
+  const modelsLine = "*Models: gemini-4-neon-high, claude-opus-5-5-medium*";
+  const body = reviewBody({
+    sha, modelsLine, answer: { summary: { critical: "None.", suggestions: "None.", nits: "None.", checked: "Checked." }, findings: [] },
+    inBody: [], dropped: [], diffCut: false,
+  });
+  assert.ok(body.startsWith(`## AI review of ${sha}\n\n${modelsLine}\n\n**🔴 Critical Issues**`));
+  const fail = failureBody(sha, "All models failed.", "", modelsLine);
+  assert.ok(fail.startsWith(`## AI review of ${sha}\n\n${modelsLine}\n\nAll models failed.`));
 });

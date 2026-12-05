@@ -22,6 +22,224 @@ import { pathToFileURL } from "node:url";
 
 const BINARY_SNIFF_BYTES = 8192;
 const DIFF_CUT_NOTE = "(The diff was cut at the last whole hunk to fit the size limit.)\n";
+const MAX_RELATED_TESTS = 10;
+const MAX_GOVERNING_SPECS = 5;
+const MAX_REFERENCE_BYTES = 24 * 1024;
+const MAX_SCAN_FILES = 500;
+const MAX_SCAN_FILE_BYTES = 256 * 1024;
+const IGNORED_DIRS = new Set([
+  ".git", "node_modules", "target", "dist", "build", ".worktrees", "vendor", ".venv", "__pycache__", ".next",
+]);
+const IGNORED_FILES = new Set([
+  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock",
+]);
+const SYMBOL_STOPWORDS = new Set([
+  "default", "export", "import", "return", "async", "await", "const", "function", "class",
+  "struct", "enum", "type", "interface", "public", "private", "static", "readonly", "string",
+  "number", "boolean", "object", "undefined", "null", "true", "false", "main", "test", "init",
+  "index", "error", "result", "value", "config", "options", "props", "state", "data", "item",
+]);
+
+/**
+ * Extracts likely declared/changed identifier names from added/removed diff lines.
+ * @param {string} diff
+ * @returns {string[]}
+ */
+export function extractDiffSymbols(diff) {
+  /** @type {Set<string>} */
+  const symbols = new Set();
+  const patterns = [
+    /\b(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]{3,})/,
+    /\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]{3,})\s*=/,
+    /\b(?:export\s+)?(?:class|interface|type|enum|struct|trait)\s+([A-Za-z_][A-Za-z0-9_]{3,})/,
+    /\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]{3,})/,
+    /\b(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]{3,})/,
+    /\bfunc\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]{3,})/,
+    /^([A-Za-z_][A-Za-z0-9_]{3,})\s*\(\)\s*\{/,
+  ];
+  for (const line of diff.split("\n")) {
+    if (!line.startsWith("+") && !line.startsWith("-")) continue;
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    const content = line.slice(1).trim();
+    for (const pattern of patterns) {
+      const match = pattern.exec(content);
+      if (match && !SYMBOL_STOPWORDS.has(match[1].toLowerCase())) {
+        symbols.add(match[1]);
+        if (symbols.size >= 40) return [...symbols];
+      }
+    }
+  }
+  return [...symbols];
+}
+
+/**
+ * Walks regular files inside `root`, skipping symlinks and ignored directories.
+ * @param {string} root
+ * @param {number} maxDepth
+ * @param {number} maxFiles
+ * @returns {Promise<string[]>} relative POSIX paths
+ */
+async function walkRegularFiles(root, maxDepth = 8, maxFiles = MAX_SCAN_FILES) {
+  /** @type {string[]} */
+  const found = [];
+  /** @param {string} rel @param {number} depth */
+  async function walk(rel, depth) {
+    if (found.length >= maxFiles || depth > maxDepth) return;
+    let entries;
+    try {
+      entries = await readdir(rel ? join(root, rel) : root);
+    } catch {
+      return;
+    }
+    entries.sort();
+    for (const entry of entries) {
+      if (found.length >= maxFiles) return;
+      if (IGNORED_DIRS.has(entry)) continue;
+      const next = rel ? `${rel}/${entry}` : entry;
+      let stats;
+      try {
+        stats = await lstat(join(root, next));
+      } catch {
+        continue;
+      }
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        await walk(next, depth + 1);
+      } else if (stats.isFile() && !IGNORED_FILES.has(entry) && stats.size <= MAX_SCAN_FILE_BYTES) {
+        found.push(next);
+      }
+    }
+  }
+  await walk("", 0);
+  return found;
+}
+
+/**
+ * Finds untouched sibling test files corresponding to changed source files.
+ * @param {string} checkoutReal
+ * @param {string[]} changedPaths
+ * @param {Set<string>} excludeSet
+ * @returns {Promise<string[]>}
+ */
+async function findRelatedTests(checkoutReal, changedPaths, excludeSet) {
+  /** @type {Set<string>} */
+  const candidates = new Set();
+  for (const changed of changedPaths) {
+    const baseName = changed.split("/").pop() ?? "";
+    if (/(?:\.test\.|\.spec\.|^test_|_test\.|\.bats$)/.test(baseName)) continue;
+    const dot = baseName.lastIndexOf(".");
+    if (dot <= 0) continue;
+    const stem = baseName.slice(0, dot);
+    const ext = baseName.slice(dot);
+    const dir = dirname(changed);
+    const prefix = dir === "." ? "" : `${dir}/`;
+    for (const rel of [
+      `${prefix}${stem}.test${ext}`,
+      `${prefix}${stem}.spec${ext}`,
+      `${prefix}test_${stem}${ext}`,
+      `${prefix}${stem}_test${ext}`,
+      `${prefix}__tests__/${stem}.test${ext}`,
+      `${prefix}tests/test_${stem}${ext}`,
+      `${prefix}test/${stem}.test${ext}`,
+      `${prefix}test/${stem}.bats`,
+      `test/${stem}.test${ext}`,
+      `tests/test_${stem}${ext}`,
+      `tests/${stem}.test${ext}`,
+    ]) {
+      if (!excludeSet.has(rel)) candidates.add(rel);
+    }
+  }
+  /** @type {string[]} */
+  const found = [];
+  for (const rel of candidates) {
+    if (found.length >= MAX_RELATED_TESTS) break;
+    try {
+      const stats = await checkInside(checkoutReal, rel, rel);
+      if (stats?.isFile()) found.push(rel);
+    } catch {
+      // Skip any candidate that is a symlink or invalid path.
+    }
+  }
+  return found;
+}
+
+/**
+ * Finds untouched docs markdown specs whose YAML frontmatter `governs:` matches a changed path.
+ * @param {string} checkoutReal
+ * @param {string[]} changedPaths
+ * @param {Set<string>} excludeSet
+ * @returns {Promise<string[]>}
+ */
+async function findGoverningSpecs(checkoutReal, changedPaths, excludeSet) {
+  const docsRoot = join(checkoutReal, "docs");
+  let docsStats;
+  try {
+    docsStats = await lstat(docsRoot);
+  } catch {
+    return [];
+  }
+  if (!docsStats.isDirectory() || docsStats.isSymbolicLink()) return [];
+  const docFiles = await walkRegularFiles(docsRoot, 4, 200);
+  /** @type {string[]} */
+  const matched = [];
+  for (const relDoc of docFiles) {
+    if (matched.length >= MAX_GOVERNING_SPECS) break;
+    if (!relDoc.endsWith(".md")) continue;
+    const fullRel = `docs/${relDoc}`;
+    if (excludeSet.has(fullRel)) continue;
+    const text = await readText(join(checkoutReal, fullRel));
+    if (!text || !text.startsWith("---\n")) continue;
+    const end = text.indexOf("\n---", 4);
+    if (end === -1) continue;
+    const fm = text.slice(4, end);
+    const governsMatch = /^governs:\s*\n((?:[ \t]*-[ \t]+.+\n?)+)/m.exec(fm);
+    if (!governsMatch) continue;
+    const paths = governsMatch[1]
+      .split("\n")
+      .map((line) => line.replace(/^[ \t]*-[ \t]+/, "").replace(/^["']|["']$/g, "").trim())
+      .filter(Boolean);
+    const hits = paths.some((governed) =>
+      changedPaths.some((changed) => changed === governed || changed.startsWith(governed.endsWith("/") ? governed : `${governed}/`)),
+    );
+    if (hits) matched.push(fullRel);
+  }
+  return matched;
+}
+
+/**
+ * Searches untouched checkout files for callers/references to symbols changed in the diff.
+ * @param {string} checkoutReal
+ * @param {string} diff
+ * @param {Set<string>} excludeSet
+ * @returns {Promise<string>}
+ */
+async function findReferences(checkoutReal, diff, excludeSet) {
+  const symbols = extractDiffSymbols(diff);
+  if (symbols.length === 0) return "";
+  const regex = new RegExp(`\\b(?:${symbols.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`);
+  const files = await walkRegularFiles(checkoutReal);
+  /** @type {string[]} */
+  const lines = [];
+  let bytes = 0;
+  for (const rel of files) {
+    if (excludeSet.has(rel)) continue;
+    const text = await readText(join(checkoutReal, rel));
+    if (!text) continue;
+    const fileLines = text.split("\n");
+    for (let i = 0; i < fileLines.length; i += 1) {
+      if (!regex.test(fileLines[i])) continue;
+      const entry = `${oneLine(rel)}:${i + 1}: ${oneLine(fileLines[i].trim()).slice(0, 200)}`;
+      const entryBytes = byteLength(entry) + 1;
+      if (bytes + entryBytes > MAX_REFERENCE_BYTES) {
+        lines.push("... (references truncated to fit size limit)");
+        return lines.join("\n");
+      }
+      lines.push(entry);
+      bytes += entryBytes;
+    }
+  }
+  return lines.join("\n");
+}
 
 const byteLength = (/** @type {string} */ text) => Buffer.byteLength(text);
 
@@ -259,6 +477,30 @@ export async function pack({ checkout, outFile, pr, changedPaths, earlierReviews
     candidates.push({ label, name: label, text: review });
   });
 
+  // Lower-priority code-graph context (related tests, governing specs, callers/references):
+  // packed only if room remains after the PR's own files, and never reported in `dropped`.
+  /** @type {Part[]} */
+  const contextParts = [];
+  const contextExclude = new Set([...changedPaths, ...chain]);
+  for (const relTest of await findRelatedTests(checkoutReal, changedPaths, contextExclude)) {
+    const text = await readText(join(checkoutReal, relTest));
+    if (text !== undefined) {
+      contextExclude.add(relTest);
+      contextParts.push({ label: oneLine(`related test: ${relTest}`), name: oneLine(relTest), text });
+    }
+  }
+  for (const spec of await findGoverningSpecs(checkoutReal, changedPaths, contextExclude)) {
+    const text = await readText(join(checkoutReal, spec));
+    if (text !== undefined) {
+      contextExclude.add(spec);
+      contextParts.push({ label: oneLine(`spec: ${spec}`), name: oneLine(spec), text });
+    }
+  }
+  const refs = await findReferences(checkoutReal, pr.diff, contextExclude);
+  if (refs !== "") {
+    contextParts.push({ label: "references: callers and usages", name: "references", text: refs });
+  }
+
   const prPart = fencedPart("pull request", `# ${pr.title}\n\n${pr.body}\n\n## Commits\n\n${pr.commits}`);
   const { part: diffPart, cut } = fitDiff(pr.diff, limitBytes - byteLength(prPart));
   const included = ["pull request", "diff"];
@@ -270,6 +512,13 @@ export async function pack({ checkout, outFile, pr, changedPaths, earlierReviews
       dropped.push(`${name}: over the size limit`);
       continue;
     }
+    remaining -= byteLength(part);
+    document.push(part);
+    included.push(label);
+  }
+  for (const { label, text } of contextParts) {
+    const part = fencedPart(label, text);
+    if (byteLength(part) > remaining) continue;
     remaining -= byteLength(part);
     document.push(part);
     included.push(label);

@@ -6,6 +6,9 @@ You have no tools. Everything you can see about this pull request is in the atta
 - `diff`: the whole diff, unless a note under it says it was cut
 - `AGENTS.md: <path>`: each AGENTS.md from the root to a changed file, except one this pull request changes, which is attached as `file:`
 - `file: <path>`: a changed file in full, as it is in the merge commit
+- `related test: <path>`: an untouched sibling test file for a changed source file
+- `spec: <path>`: a design spec under `docs/` whose `governs:` frontmatter covers a changed path
+- `references: callers and usages`: untouched lines across the repository matching symbols changed in the diff
 - `extra: <path>`: more material from the workflow that runs this review
 - `skill: <path>`: the github-actions-hardening skill; `.review-skills/github-actions-hardening/<path>` above means this part
 - `earlier review <n>`: your earlier reviews of this pull request
