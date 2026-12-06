@@ -380,3 +380,25 @@ test("packs untouched sibling test, governing spec, and symbol callers without d
   assert.match(doc, /src\/client\.js:1: const out = retryRequest\('\/health'\);/);
   assert.doesNotMatch(doc, /SECRET=retryRequest/);
 });
+
+test("earlier reviews are packed ahead of changed files so large PRs keep prior rounds", async () => {
+  await put(checkout, "big.txt", "x".repeat(2000));
+  await run({ earlierReviews: ["round 1 review"] });
+  const limitBytes = (await sizeOf()) + 10;
+  const result = await run({ changedPaths: ["big.txt"], earlierReviews: ["round 1 review"], limitBytes });
+  assert.deepEqual(result.included, ["pull request", "diff", "earlier review 1"]);
+  assert.deepEqual(result.dropped, ["big.txt: over the size limit"]);
+});
+
+test("lockfiles in changedPaths are dropped as lockfile without consuming budget, while symlinks are still refused", async () => {
+  await put(checkout, "package-lock.json", "{}\n".repeat(1000));
+  await put(checkout, "sub/Cargo.lock", "lock\n".repeat(1000));
+  await put(checkout, "src/app.js", "export const ok = true;\n");
+  const result = await run({ changedPaths: ["package-lock.json", "sub/Cargo.lock", "src/app.js"] });
+  assert.deepEqual(result.included, ["pull request", "diff", "file: src/app.js"]);
+  assert.deepEqual(result.dropped, ["package-lock.json: lockfile", "sub/Cargo.lock: lockfile"]);
+
+  await put(root, "secret.lock", "SECRET");
+  await symlink(join(root, "secret.lock"), join(checkout, "yarn.lock"));
+  await assert.rejects(run({ changedPaths: ["yarn.lock"] }), /refusing symlink: yarn\.lock/);
+});

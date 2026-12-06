@@ -46,3 +46,4 @@ jobs:
             [ -n "$script" ] || continue
             printf '%s\n' "$script" | shellcheck --shell=bash -
           done
+          shellcheck --shell=bash .github/actions/review/*.sh
