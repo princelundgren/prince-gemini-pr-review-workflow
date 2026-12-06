@@ -195,7 +195,13 @@ jobs:
           const home = process.env.HOME;
           fs.writeFileSync(path.join(recordDir, `${model}.json`), JSON.stringify({
             env: process.env, args, cwd: process.cwd(), stdin: fs.readFileSync(0, "utf8"),
-            home: list(home).sort(), keychains: fs.readlinkSync(path.join(home, "Library/Keychains")),
+            home: list(home).sort(),
+            keychains: fs.existsSync(path.join(home, "Library/Keychains")) ? fs.readlinkSync(path.join(home, "Library/Keychains")) : null,
+            tokenStat: fs.existsSync(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"))
+              ? { isSymlink: fs.lstatSync(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")).isSymbolicLink(),
+                  mode: fs.lstatSync(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")).mode & 0o777,
+                  content: fs.readFileSync(path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8") }
+              : null,
           }));
           const answer = {
             summary: { critical: "None.", suggestions: "None.", nits: "None.", checked: `Checked by ${model}.` },
@@ -242,6 +248,68 @@ jobs:
             assert.match(merged.findings[0].body, /^\[Both\]/);
             assert.equal(fs.readFileSync(join(temp, "gemini/models-line.txt"), "utf8"), "*Models: gemini-4-neon-high, claude-opus-5-5-medium*");
           ' "$temp" "$user_home"
+
+          # File-based token storage: each model gets its own 0600 copy and AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1,
+          # with no Library/Keychains symlink so parallel agy runs cannot race on macOS Keychain.
+          rm -rf "$temp/records"
+          mkdir -p "$user_home/.gemini/antigravity-cli"
+          printf '%s' '{"token":"dummy"}' > "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
+          MODELS="gemini-4-neon-high,claude-opus-5-5-medium" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"
+          [ ! -e "$temp/gemini/call-failure.txt" ] || { echo "::error::The file-token call failed: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const { join } = require("node:path");
+            const [temp] = process.argv.slice(1);
+            ["gemini-4-neon-high", "claude-opus-5-5-medium"].forEach((model, i) => {
+              const idx = String(i + 1);
+              const seen = JSON.parse(fs.readFileSync(join(temp, "records", model + ".json"), "utf8"));
+              assert.deepEqual(seen.env, {
+                PATH: "/usr/bin:/bin",
+                HOME: join(temp, "gemini-home", idx),
+                AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+              });
+              assert.deepEqual(seen.home, [
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                ".gemini/antigravity-cli/settings.json",
+                ".gemini/config/agents/gemini-review.md",
+              ]);
+              assert.equal(seen.keychains, null);
+              assert.deepEqual(seen.tokenStat, { isSymlink: false, mode: 0o600, content: "{\"token\":\"dummy\"}" });
+            });
+          ' "$temp"
+          [ ! -e "$temp/gemini-home" ] || { echo "::error::$temp/gemini-home was not scrubbed on step exit."; exit 1; }
+
+          # File-token-only (no Library/Keychains): still succeeds.
+          rm -rf "$temp/records" "$user_home/Library"
+          MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"
+          [ ! -e "$temp/gemini/call-failure.txt" ] || { echo "::error::File-token-only call failed: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+
+          # Empty token file: fails fast rather than silently falling back to Keychain.
+          : > "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
+          if MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"; then
+            echo "::error::An empty token file passed."
+            exit 1
+          fi
+          grep -q 'empty or unreadable' "$temp/gemini/call-failure.txt" || { echo "::error::Unexpected empty-token failure: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+          rm -f "$temp/gemini/call-failure.txt"
+
+          # Neither token file nor Library/Keychains: fails fast with call-failure.txt.
+          bare_home="$temp/bare-user"
+          mkdir -p "$bare_home"
+          if MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$bare_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"; then
+            echo "::error::A user home with neither token file nor Library/Keychains passed."
+            exit 1
+          fi
+          grep -q 'no agy token file or login keychain' "$temp/gemini/call-failure.txt" || { echo "::error::Unexpected missing-auth failure: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+          rm -f "$temp/gemini/call-failure.txt"
+          mkdir -p "$user_home/Library/Keychains"
+          rm -f "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
 
           inside=$(realpath "$(mktemp -d)")
           git init -q "$inside"
