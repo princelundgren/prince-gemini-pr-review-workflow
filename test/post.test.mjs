@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { failureBody, post, readEnv, reviewBody } from "../.github/actions/review/post.mjs";
+
+const postScript = fileURLToPath(new URL("../.github/actions/review/post.mjs", import.meta.url));
 
 const sha = "abc1234def";
 const diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,2 @@\n x\n+y\n";
@@ -428,4 +432,26 @@ test("post returns true when a review posts and false when a failure notice is p
   assert.equal(await post({ ...args, ...(await files(answerText([inlineFinding]))), fetch: retried.stub }), true);
   const failed = stubFetch([200]);
   assert.equal(await post({ ...args, ...(await files(undefined)), earlierFailure: "Model failed.", fetch: failed.stub }), false);
+});
+
+test("post.mjs exits 0 on posted review and 1 on failure notice or missing env", async () => {
+  const missing = spawnSync(process.execPath, [postScript], { env: { PATH: process.env.PATH }, encoding: "utf8" });
+  assert.equal(missing.status, 1);
+
+  const fetchStub = "data:text/javascript," + encodeURIComponent("globalThis.fetch = async () => new Response('{}', { status: 200 });");
+  const paths = await files(answerText([inlineFinding]));
+  const baseEnv = {
+    PATH: process.env.PATH,
+    REPO: "o/r", PR: "7", SHA: sha, GITHUB_TOKEN: "tkn",
+    RESPONSE_FILE: paths.responseFile, DIFF_FILE: paths.diffFile, PACK_REPORT: paths.packReport,
+  };
+
+  const ok = spawnSync(process.execPath, ["--import", fetchStub, postScript], { env: baseEnv, encoding: "utf8" });
+  assert.equal(ok.status, 0);
+
+  const failed = spawnSync(process.execPath, ["--import", fetchStub, postScript], {
+    env: { ...baseEnv, EARLIER_FAILURE: "Model failed." },
+    encoding: "utf8",
+  });
+  assert.equal(failed.status, 1);
 });

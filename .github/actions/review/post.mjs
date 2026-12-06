@@ -265,7 +265,7 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((error) => {
-    console.log(`::warning::${error instanceof Error ? error.message : String(error)}`);
+    console.log(`::error::${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
   });
 }

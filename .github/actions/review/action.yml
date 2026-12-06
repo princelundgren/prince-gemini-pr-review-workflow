@@ -289,6 +289,8 @@ runs:
         INSTALL_OUTCOME: ${{ steps.install.outcome }}
         AGY_OUTCOME: ${{ steps.ask-agy.outcome }}
         GEMINI_EXIT_STATUS: ${{ steps.ask.outputs.status }}
+        MODELS_LINE: ''
+        EARLIER_FAILURE: ''
       run: |
         if [ -s "$RUNNER_TEMP/gemini/models-line.txt" ]; then
           MODELS_LINE=$(cat "$RUNNER_TEMP/gemini/models-line.txt")
