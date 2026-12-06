@@ -19,14 +19,14 @@ permissions: {}
 
 jobs:
   gemini-review:
-    # Only the maintainer's account (id 4346800) starts a review: each run makes a paid API call
-    # (callers that want lower spend can opt into types: [labeled] with gemini-review), and the
-    # reader role trusts only runs that account started. A re-run keeps the original actor, so
-    # whoever re-runs it must be that actor too. A pull request from another repository gets no
-    # secrets, so its run could only fail. The author must be a person, so Gemini never reads the
-    # text of a pull request a bot opened, such as Dependabot's release notes; commits inside a
-    # person's pull request can come from anyone. A caller picks the trigger, so the event and
-    # action are checked here too.
+    # Only the maintainer's account (id 4346800) starts a review: the dispatch runner holds the
+    # maintainer's subscription sign-in (callers that want opt-in runs can use types: [labeled] with
+    # gemini-review), and the reader role trusts only runs that account started. A re-run keeps the
+    # original actor, so whoever re-runs it must be that actor too. A pull request from another
+    # repository gets no secrets, so its run could only fail. The author must be a person, so Gemini
+    # never reads the text of a pull request a bot opened, such as Dependabot's release notes; commits
+    # inside a person's pull request can come from anyone. A caller picks the trigger, so the event
+    # and action are checked here too.
     if: >-
       github.event_name == 'pull_request'
       && (

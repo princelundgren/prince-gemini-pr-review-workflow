@@ -38,7 +38,7 @@ if [ "$api_files_ok" -eq 0 ] || [ "$file_count" -ge 3000 ]; then
     echo "::error::Could not list changed files: HEAD^1 is not available in the local checkout."
     exit 1
   fi
-  git -C "$workspace" diff --name-only -z HEAD^1 HEAD -- \
+  git -C "$workspace" diff --name-only -z -M --no-relative HEAD^1 HEAD -- \
     | node -e '
         const buf = require("node:fs").readFileSync(0);
         const paths = buf.toString("utf8").split("\0").filter(Boolean);
