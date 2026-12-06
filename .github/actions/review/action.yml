@@ -117,6 +117,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        REVIEW_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PR_TITLE: ${{ github.event.pull_request.title }}
         PR_BODY: ${{ github.event.pull_request.body }}
@@ -270,6 +271,7 @@ runs:
       shell: bash
       env:
         MODELS: ${{ inputs.models }}
+        REVIEW_ACTION_DIR: ${{ github.action_path }}
       run: |
         bash "$GITHUB_ACTION_PATH/ask-agy.sh"
 

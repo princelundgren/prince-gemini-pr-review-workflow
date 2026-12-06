@@ -420,3 +420,12 @@ test("reviewBody and failureBody include modelsLine directly under the heading w
   const fail = failureBody(sha, "All models failed.", "", modelsLine);
   assert.ok(fail.startsWith(`## AI review of ${sha}\n\n${modelsLine}\n\nAll models failed.`));
 });
+
+test("post returns true when a review posts and false when a failure notice is posted", async () => {
+  const ok = stubFetch([200]);
+  assert.equal(await post({ ...args, ...(await files(answerText([inlineFinding]))), fetch: ok.stub }), true);
+  const retried = stubFetch([422, 200]);
+  assert.equal(await post({ ...args, ...(await files(answerText([inlineFinding]))), fetch: retried.stub }), true);
+  const failed = stubFetch([200]);
+  assert.equal(await post({ ...args, ...(await files(undefined)), earlierFailure: "Model failed.", fetch: failed.stub }), false);
+});

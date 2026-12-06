@@ -151,11 +151,12 @@ async function readIfPresent(path) {
 
 /**
  * Posts Gemini's answer as one COMMENT review. Never throws and never logs the model's text.
+ * Returns `true` when a review posted and `false` when a failure notice was posted instead.
  * `earlierFailure`, when set, is the action's own account of what kept Gemini from answering, and is posted as the failure instead.
  * `geminiExitStatus`, when set and not 0, is the exit status of the failed gemini-api call; the notice names it
  * and leaves the error itself to the job log, where secrets are masked.
  * @param {{ repo: string, pr: number, sha: string, responseFile: string, diffFile: string, packReport: string, token: string, modelsLine?: string, earlierFailure?: string, geminiExitStatus?: number, fetch?: typeof fetch }} input
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 export async function post({ repo, pr, sha, responseFile, diffFile, packReport, token, modelsLine, earlierFailure, geminiExitStatus, fetch: fetchImpl = fetch }) {
   /** @param {{ body: string, comments: object[], commit_id?: string }} review @returns {Promise<number>} the HTTP status, 0 when the request never got one */
@@ -179,11 +180,12 @@ export async function post({ repo, pr, sha, responseFile, diffFile, packReport, 
   }
 
   // No commit_id: GitHub refuses one whose commit is gone after a force-push, and the notice must still land.
-  /** @param {string} reason @param {string} raw */
+  /** @param {string} reason @param {string} raw @returns {Promise<false>} */
   async function postFailure(reason, raw) {
     const status = await submit({ body: failureBody(sha, reason, raw, modelsLine), comments: [] });
     console.log(`Posted the failure notice (HTTP ${status}).`);
     if (status < 200 || status >= 300) console.log(`::warning::Could not post the failure notice (HTTP ${status}).`);
+    return false;
   }
 
   if (earlierFailure) return postFailure(earlierFailure, "");
@@ -221,11 +223,14 @@ export async function post({ repo, pr, sha, responseFile, diffFile, packReport, 
   const comments = inline.map(({ path, line, side, severity, body }) => ({ path, line, side, body: neutralise(`${severity} ${body}`) }));
 
   const status = await submit({ commit_id: sha, body: reviewBody({ sha, modelsLine, answer, inBody, dropped, diffCut }), comments });
-  if (status >= 200 && status < 300) return console.log(`Posted the review (HTTP ${status}).`);
+  if (status >= 200 && status < 300) {
+    console.log(`Posted the review (HTTP ${status}).`);
+    return true;
+  }
   if (status === 422 && comments.length > 0) {
     const retried = await submit({ commit_id: sha, body: reviewBody({ sha, modelsLine, answer, inBody: answer.findings, dropped, diffCut }), comments: [] });
     console.log(`Retried without inline comments (HTTP ${retried}).`);
-    if (retried >= 200 && retried < 300) return;
+    if (retried >= 200 && retried < 300) return true;
     return postFailure(`Posting the review failed (HTTP ${retried}).`, "");
   }
   return postFailure(`Posting the review failed (HTTP ${status}).`, "");
@@ -254,11 +259,13 @@ export function readEnv(env) {
 }
 
 async function main() {
-  await post(readEnv(process.env));
+  const posted = await post(readEnv(process.env));
+  if (!posted) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((error) => {
     console.log(`::warning::${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
   });
 }
