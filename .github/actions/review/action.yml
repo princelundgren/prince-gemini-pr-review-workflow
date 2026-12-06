@@ -13,7 +13,7 @@ inputs:
   models:
     description: >-
       Comma-separated Antigravity model IDs to run in parallel and merge into one review.
-    default: gemini-4-neon-high,claude-opus-5-5-medium
+    default: gemini-4-neon-high
   gemini-api-key:
     description: The Gemini API key, for the api call.
     default: ''

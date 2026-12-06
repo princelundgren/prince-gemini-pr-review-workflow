@@ -3,8 +3,9 @@
 [![Lint workflows](https://github.com/princelundgren/prince-gemini-pr-review-workflow/actions/workflows/lint.yml/badge.svg)](https://github.com/princelundgren/prince-gemini-pr-review-workflow/actions/workflows/lint.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A GitHub Actions workflow and composite action that reviews pull requests in parallel across
-configured Antigravity models (by default `gemini-4-neon-high` and `claude-opus-5-5-medium`) using
+A GitHub Actions workflow and composite action that reviews pull requests across
+configured Antigravity models (by default `gemini-4-neon-high`; comma-separated multi-model
+lists run in parallel and merge into one review) using
 the same review checklist as [`prince-claude-pr-review-workflow`](https://github.com/princelundgren/prince-claude-pr-review-workflow)
 and posts one combined comment review (`## AI review of <sha>`) listing the models used.
 
