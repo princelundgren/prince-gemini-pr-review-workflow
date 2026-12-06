@@ -71,9 +71,12 @@ runs:
             echo "::error::call must be api or antigravity, not '$CALL'."; exit 1 ;;
         esac
 
+    # fetch-depth: 2 fetches the merge commit and its two parents (base = HEAD^1, head = HEAD^2)
+    # so the pack step can fall back to local git diff when gh pr diff hits GitHub's 300-file cap.
     - name: Check out the merge commit
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        fetch-depth: 2
         persist-credentials: false
 
     - name: Refuse symlinks
@@ -137,10 +140,14 @@ runs:
         mkdir "$DIR"
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits" --paginate \
           --jq '.[] | "\(.sha[0:8]) \(.commit.message)\n"' > "$DIR/commits.txt"
-        # gh exits non-zero when GitHub refuses a diff over its size limit.
+        # gh exits non-zero when GitHub refuses a diff over its 300-file API limit; fall back to
+        # diffing the checked-out merge commit against its base parent (HEAD^1).
         if ! gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" > "$DIR/diff.txt" || [ ! -s "$DIR/diff.txt" ]; then
-          echo "::error::GitHub gave no diff for this pull request (it may be over GitHub's diff size limit)."
-          exit 1
+          echo "::notice::gh pr diff failed or returned no diff (for example, over GitHub's 300-file limit); falling back to local git diff HEAD^1 HEAD."
+          if ! git -C "$GITHUB_WORKSPACE" diff --no-ext-diff --no-textconv --no-color --no-relative --src-prefix=a/ --dst-prefix=b/ -M HEAD^1 HEAD -- > "$DIR/diff.txt" || [ ! -s "$DIR/diff.txt" ]; then
+            echo "::error::Could not obtain a diff for this pull request from GitHub or the local checkout."
+            exit 1
+          fi
         fi
         gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate \
           --jq '.[].filename | @json' > "$DIR/changed-paths.jsonl"

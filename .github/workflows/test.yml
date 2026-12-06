@@ -103,7 +103,28 @@ jobs:
             echo "::error::A pull request with no diff passed."
             exit 1
           fi
-          grep -q '::error::GitHub gave no diff' "$RUNNER_TEMP/pack-log" || { echo "::error::No diff gave: $(cat "$RUNNER_TEMP/pack-log")"; exit 1; }
+          grep -q '::error::Could not obtain a diff' "$RUNNER_TEMP/pack-log" || { echo "::error::No diff gave: $(cat "$RUNNER_TEMP/pack-log")"; exit 1; }
+
+          # When gh pr diff fails (e.g. >300 files), fall back to local git diff HEAD^1 HEAD.
+          merge_repo="$RUNNER_TEMP/merge-checkout"
+          git init -q -b main "$merge_repo"
+          git -C "$merge_repo" config user.name test
+          git -C "$merge_repo" config user.email test@example.com
+          echo "base" > "$merge_repo/x"
+          git -C "$merge_repo" add x && git -C "$merge_repo" commit -q -m base
+          git -C "$merge_repo" checkout -q -b feat
+          echo "changed" > "$merge_repo/x"
+          git -C "$merge_repo" add x && git -C "$merge_repo" commit -q -m feat
+          git -C "$merge_repo" checkout -q main
+          git -C "$merge_repo" merge -q --no-ff feat -m merge
+          : > "$GITHUB_OUTPUT"
+          if ! PATH="$RUNNER_TEMP/stub-bin:$PATH" GH_TOKEN=x PR_NUMBER=7 PR_TITLE=t PR_BODY=b EVENT_HEAD_SHA=aaa \
+            GITHUB_REPOSITORY=o/r GITHUB_WORKSPACE="$merge_repo" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            STUB_HEAD=aaa STUB_NO_DIFF=1 bash -eo pipefail "$RUNNER_TEMP/pack.sh" > "$RUNNER_TEMP/pack-log" 2>&1; then
+            echo "::error::Local git diff fallback failed: $(cat "$RUNNER_TEMP/pack-log")"
+            exit 1
+          fi
+          grep -q '^+changed$' "$RUNNER_TEMP/gemini/diff.txt" || { echo "::error::Fallback diff missed change: $(cat "$RUNNER_TEMP/gemini/diff.txt")"; exit 1; }
 
           if ! run_pack bbb; then
             echo "::error::A moved head ended the step with an error: $(cat "$RUNNER_TEMP/pack-log")"
