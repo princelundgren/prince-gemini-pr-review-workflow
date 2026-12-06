@@ -82,7 +82,10 @@ jobs:
           case "$*" in
             "pr diff"*) [ -z "$STUB_NO_DIFF" ] || exit 1; echo "diff --git a/x b/x" ;;
             *"/commits"*) echo "abc12345 message" ;;
-            *"/files"*) [ -z "${STUB_NO_FILES:-}" ] || exit 1; echo '"x"' ;;
+            *"/files"*)
+              [ -z "${STUB_NO_FILES:-}" ] || exit 1
+              if [ -n "${STUB_MANY_FILES:-}" ]; then seq 3000 | sed 's/.*/"from-api"/'; else echo '"x"'; fi
+              ;;
             *"/reviews"*) ;;
             *"pulls/7 --jq .head.sha") echo "$STUB_HEAD" ;;
           esac
@@ -135,6 +138,15 @@ jobs:
             exit 1
           fi
           [ "$(cat "$RUNNER_TEMP/gemini/changed-paths.jsonl")" = '"x"' ] || { echo "::error::Fallback changed-paths gave: $(cat "$RUNNER_TEMP/gemini/changed-paths.jsonl")"; exit 1; }
+
+          : > "$GITHUB_OUTPUT"
+          if ! PATH="$RUNNER_TEMP/stub-bin:$PATH" GH_TOKEN=x PR_NUMBER=7 PR_TITLE=t PR_BODY=b EVENT_HEAD_SHA=aaa \
+            GITHUB_REPOSITORY=o/r GITHUB_WORKSPACE="$merge_repo" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            STUB_HEAD=aaa STUB_MANY_FILES=1 bash -eo pipefail "$RUNNER_TEMP/pack.sh" > "$RUNNER_TEMP/pack-log" 2>&1; then
+            echo "::error::3,000-file cap changed-paths fallback failed: $(cat "$RUNNER_TEMP/pack-log")"
+            exit 1
+          fi
+          [ "$(cat "$RUNNER_TEMP/gemini/changed-paths.jsonl")" = '"x"' ] || { echo "::error::3,000-file cap fallback gave: $(cat "$RUNNER_TEMP/gemini/changed-paths.jsonl")"; exit 1; }
 
           if ! run_pack bbb; then
             echo "::error::A moved head ended the step with an error: $(cat "$RUNNER_TEMP/pack-log")"

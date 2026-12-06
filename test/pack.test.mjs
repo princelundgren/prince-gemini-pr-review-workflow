@@ -381,14 +381,42 @@ test("packs untouched sibling test, governing spec, and symbol callers without d
   assert.doesNotMatch(doc, /SECRET=retryRequest/);
 });
 
-test("earlier reviews are packed ahead of changed files so large PRs keep prior rounds", async () => {
+test("extra material and earlier reviews are packed ahead of changed files so large PRs keep prior rounds", async () => {
   await put(checkout, "big.txt", "x".repeat(2000));
-  await run({ earlierReviews: ["round 1 review"] });
-  const limitBytes = (await sizeOf()) + 10;
-  const result = await run({ changedPaths: ["big.txt"], earlierReviews: ["round 1 review"], limitBytes });
-  assert.deepEqual(result.included, ["pull request", "diff", "earlier review 1"]);
+  await run({ changedPaths: ["big.txt"] });
+  const limitBytes = (await sizeOf()) + 5;
+  const extra = join(root, "extra");
+  await put(extra, "note.md", "extra note");
+  const result = await run({
+    changedPaths: ["big.txt"],
+    extraDir: extra,
+    earlierReviews: ["round 1 review"],
+    limitBytes,
+  });
+  assert.deepEqual(result.included, ["pull request", "diff", "extra: note.md", "earlier review 1"]);
   assert.deepEqual(result.dropped, ["big.txt: over the size limit"]);
 });
+
+test(
+  "code-graph context scan is skipped when remaining budget is below the context threshold",
+  { skip: process.getuid?.() === 0 && "root ignores file modes" },
+  async () => {
+    await put(checkout, "src/retry.js", "export function retryRequest(url) { return url; }\n");
+    await put(checkout, "src/retry.test.js", "import { retryRequest } from './retry.js';\n");
+    await put(checkout, "src/caller.js", "retryRequest('/health');\n");
+    await run({ changedPaths: ["src/retry.js"] });
+    const limitBytes = (await sizeOf()) + 20;
+    try {
+      await chmod(join(checkout, "src/retry.test.js"), 0o000);
+      await chmod(join(checkout, "src/caller.js"), 0o000);
+      const result = await run({ changedPaths: ["src/retry.js"], limitBytes });
+      assert.deepEqual(result.included, ["pull request", "diff", "file: src/retry.js"]);
+    } finally {
+      await chmod(join(checkout, "src/retry.test.js"), 0o644);
+      await chmod(join(checkout, "src/caller.js"), 0o644);
+    }
+  },
+);
 
 test("lockfiles in changedPaths are dropped as lockfile without consuming budget, while symlinks are still refused", async () => {
   await put(checkout, "package-lock.json", "{}\n".repeat(1000));

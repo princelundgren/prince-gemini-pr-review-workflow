@@ -4,8 +4,8 @@ set -euo pipefail
 # Fetches a pull request's diff and changed file paths into $DIR/{diff.txt,changed-paths.jsonl}.
 # Falls back to local git diff against HEAD^1 when GitHub's REST API caps are hit (300 files for
 # diff, 3,000 files for /files).
-# Inputs via env: REPO (defaults to GITHUB_REPOSITORY), PR_NUMBER, GITHUB_WORKSPACE, DIR, GH_TOKEN.
-repo="${REPO:-${GITHUB_REPOSITORY:?REPO or GITHUB_REPOSITORY is required}}"
+# Inputs via env: REVIEW_REPO (defaults to GITHUB_REPOSITORY), PR_NUMBER, GITHUB_WORKSPACE, DIR, GH_TOKEN.
+repo="${REVIEW_REPO:-${GITHUB_REPOSITORY:?REVIEW_REPO or GITHUB_REPOSITORY is required}}"
 pr_number="${PR_NUMBER:?PR_NUMBER is required}"
 workspace="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
 dir="${DIR:?DIR is required}"

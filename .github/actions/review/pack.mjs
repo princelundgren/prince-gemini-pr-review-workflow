@@ -27,6 +27,7 @@ const MAX_GOVERNING_SPECS = 5;
 const MAX_REFERENCE_BYTES = 24 * 1024;
 const MAX_SCAN_FILES = 500;
 const MAX_SCAN_FILE_BYTES = 256 * 1024;
+const MIN_CONTEXT_BYTES = 128;
 const IGNORED_DIRS = new Set([
   ".git", "node_modules", "target", "dist", "build", ".worktrees", "vendor", ".venv", "__pycache__", ".next",
 ]);
@@ -475,9 +476,9 @@ export async function pack({ checkout, outFile, pr, changedPaths, earlierReviews
   const deleted = [];
   for (const [changed, stats] of changedStats) {
     if (stats === undefined) deleted.push(changed);
+    else if (!stats.isFile()) dropped.push(`${oneLine(changed)}: not a regular file`);
     else if (IGNORED_FILES.has(changed.split("/").pop() ?? "")) dropped.push(`${oneLine(changed)}: lockfile`);
-    else if (stats.isFile()) await considerCheckoutFile(changed, `file: ${changed}`, stats.size, join(checkoutReal, changed));
-    else dropped.push(`${oneLine(changed)}: not a regular file`);
+    else await considerCheckoutFile(changed, `file: ${changed}`, stats.size, join(checkoutReal, changed));
   }
 
   const prPart = fencedPart("pull request", `# ${pr.title}\n\n${pr.body}\n\n## Commits\n\n${pr.commits}`);
@@ -497,35 +498,39 @@ export async function pack({ checkout, outFile, pr, changedPaths, earlierReviews
   }
 
   // Lower-priority code-graph context (related tests, governing specs, callers/references):
-  // scanned and packed only if room remains after the PR's own files, and never reported in `dropped`.
-  if (remaining > 0) {
-    /** @type {Part[]} */
-    const contextParts = [];
+  // scanned and packed incrementally only while enough room remains for a fenced context part,
+  // and never reported in `dropped`.
+  /** @param {string} label @param {string} text */
+  const packContextPart = (label, text) => {
+    const part = fencedPart(label, text);
+    if (byteLength(part) > remaining) return;
+    remaining -= byteLength(part);
+    document.push(part);
+    included.push(label);
+  };
+  if (remaining >= MIN_CONTEXT_BYTES) {
     const contextExclude = new Set([...changedPaths, ...chain]);
     for (const relTest of await findRelatedTests(checkoutReal, changedPaths, contextExclude)) {
+      if (remaining < MIN_CONTEXT_BYTES) break;
       const text = await readText(join(checkoutReal, relTest));
       if (text !== undefined) {
         contextExclude.add(relTest);
-        contextParts.push({ label: oneLine(`related test: ${relTest}`), name: oneLine(relTest), text });
+        packContextPart(oneLine(`related test: ${relTest}`), text);
       }
     }
-    for (const spec of await findGoverningSpecs(checkoutReal, changedPaths, contextExclude)) {
-      const text = await readText(join(checkoutReal, spec));
-      if (text !== undefined) {
-        contextExclude.add(spec);
-        contextParts.push({ label: oneLine(`spec: ${spec}`), name: oneLine(spec), text });
+    if (remaining >= MIN_CONTEXT_BYTES) {
+      for (const spec of await findGoverningSpecs(checkoutReal, changedPaths, contextExclude)) {
+        if (remaining < MIN_CONTEXT_BYTES) break;
+        const text = await readText(join(checkoutReal, spec));
+        if (text !== undefined) {
+          contextExclude.add(spec);
+          packContextPart(oneLine(`spec: ${spec}`), text);
+        }
       }
     }
-    const refs = await findReferences(checkoutReal, pr.diff, contextExclude);
-    if (refs !== "") {
-      contextParts.push({ label: "references: callers and usages", name: "references", text: refs });
-    }
-    for (const { label, text } of contextParts) {
-      const part = fencedPart(label, text);
-      if (byteLength(part) > remaining) continue;
-      remaining -= byteLength(part);
-      document.push(part);
-      included.push(label);
+    if (remaining >= MIN_CONTEXT_BYTES) {
+      const refs = await findReferences(checkoutReal, pr.diff, contextExclude);
+      if (refs !== "") packContextPart("references: callers and usages", refs);
     }
   }
   dropped.push(...deleted.map((path) => `${oneLine(path)}: deleted`));

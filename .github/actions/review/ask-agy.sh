@@ -3,12 +3,14 @@ set -euo pipefail
 
 # Runs configured Antigravity models in parallel against $RUNNER_TEMP/gemini/{system,material}.md
 # and merges their structured answers via merge.mjs.
-# Inputs via env: MODELS, RUNNER_TEMP, HOME, ACTION_DIR (defaults to GITHUB_ACTION_PATH).
-action_dir="${ACTION_DIR:-${GITHUB_ACTION_PATH:?ACTION_DIR or GITHUB_ACTION_PATH is required}}"
-dir="$RUNNER_TEMP/gemini"
-home_base="$RUNNER_TEMP/gemini-home"
-work_base="$RUNNER_TEMP/gemini-work"
-token_file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+# Inputs via env: MODELS, RUNNER_TEMP, HOME, REVIEW_ACTION_DIR (defaults to GITHUB_ACTION_PATH).
+action_dir="${REVIEW_ACTION_DIR:-${GITHUB_ACTION_PATH:?REVIEW_ACTION_DIR or GITHUB_ACTION_PATH is required}}"
+runner_temp="${RUNNER_TEMP:?RUNNER_TEMP is required}"
+home_dir="${HOME:?HOME is required}"
+dir="$runner_temp/gemini"
+home_base="$runner_temp/gemini-home"
+work_base="$runner_temp/gemini-work"
+token_file="$home_dir/.gemini/antigravity-cli/antigravity-oauth-token"
 
 agy=$(command -v agy) || {
   echo "agy is not installed on this runner." > "$dir/call-failure.txt"
@@ -23,9 +25,9 @@ elif [ -f "$token_file" ]; then
   echo "The runner's agy token file is empty or unreadable." > "$dir/call-failure.txt"
   echo "::error::$token_file exists but is empty or unreadable."
   exit 1
-elif [ ! -d "$HOME/Library/Keychains" ]; then
+elif [ ! -d "$home_dir/Library/Keychains" ]; then
   echo "The runner's user has no agy token file or login keychain for agy's sign-in." > "$dir/call-failure.txt"
-  echo "::error::Neither $token_file nor $HOME/Library/Keychains is present."
+  echo "::error::Neither $token_file nor $home_dir/Library/Keychains is present."
   exit 1
 fi
 
@@ -42,10 +44,12 @@ fi
 
 IFS=',' read -r -a raw_models <<< "${MODELS:-}"
 model_list=()
-for m in "${raw_models[@]}"; do
-  m=$(printf '%s' "$m" | tr -d '[:space:]')
-  [ -n "$m" ] && model_list+=("$m")
-done
+if [ "${#raw_models[@]}" -gt 0 ]; then
+  for m in "${raw_models[@]}"; do
+    m=$(printf '%s' "$m" | tr -d '[:space:]')
+    [ -n "$m" ] && model_list+=("$m")
+  done
+fi
 if [ "${#model_list[@]}" -eq 0 ]; then
   echo "No models were configured for the review." > "$dir/call-failure.txt"
   exit 1
@@ -76,7 +80,7 @@ for model in "${model_list[@]}"; do
       agy_env+=(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
     else
       mkdir -p "$m_home/Library"
-      ln -s "$HOME/Library/Keychains" "$m_home/Library/Keychains"
+      ln -s "$home_dir/Library/Keychains" "$m_home/Library/Keychains"
     fi
     status=0
     (cd "$m_work" && env -i "${agy_env[@]}" "$agy" \

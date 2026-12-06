@@ -72,7 +72,8 @@ runs:
         esac
 
     # fetch-depth: 2 fetches the merge commit and its two parents (base = HEAD^1, head = HEAD^2)
-    # so the pack step can fall back to local git diff when gh pr diff hits GitHub's 300-file cap.
+    # so fetch-diff.sh can fall back to local git diff when GitHub's 300-file diff or 3,000-file
+    # /files API caps are hit.
     - name: Check out the merge commit
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
