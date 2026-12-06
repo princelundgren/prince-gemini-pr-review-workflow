@@ -380,3 +380,53 @@ test("packs untouched sibling test, governing spec, and symbol callers without d
   assert.match(doc, /src\/client\.js:1: const out = retryRequest\('\/health'\);/);
   assert.doesNotMatch(doc, /SECRET=retryRequest/);
 });
+
+test("extra material and earlier reviews are packed ahead of changed files so large PRs keep prior rounds", async () => {
+  await put(checkout, "big.txt", "x".repeat(2000));
+  await run({ changedPaths: ["big.txt"] });
+  const limitBytes = (await sizeOf()) + 5;
+  const extra = join(root, "extra");
+  await put(extra, "note.md", "extra note");
+  const result = await run({
+    changedPaths: ["big.txt"],
+    extraDir: extra,
+    earlierReviews: ["round 1 review"],
+    limitBytes,
+  });
+  assert.deepEqual(result.included, ["pull request", "diff", "extra: note.md", "earlier review 1"]);
+  assert.deepEqual(result.dropped, ["big.txt: over the size limit"]);
+});
+
+test(
+  "code-graph context scan is skipped when remaining budget is below the context threshold",
+  { skip: process.getuid?.() === 0 && "root ignores file modes" },
+  async () => {
+    await put(checkout, "src/retry.js", "export function retryRequest(url) { return url; }\n");
+    await put(checkout, "src/retry.test.js", "import { retryRequest } from './retry.js';\n");
+    await put(checkout, "src/caller.js", "retryRequest('/health');\n");
+    await run({ changedPaths: ["src/retry.js"] });
+    const limitBytes = (await sizeOf()) + 20;
+    try {
+      await chmod(join(checkout, "src/retry.test.js"), 0o000);
+      await chmod(join(checkout, "src/caller.js"), 0o000);
+      const result = await run({ changedPaths: ["src/retry.js"], limitBytes });
+      assert.deepEqual(result.included, ["pull request", "diff", "file: src/retry.js"]);
+    } finally {
+      await chmod(join(checkout, "src/retry.test.js"), 0o644);
+      await chmod(join(checkout, "src/caller.js"), 0o644);
+    }
+  },
+);
+
+test("lockfiles in changedPaths are dropped as lockfile without consuming budget, while symlinks are still refused", async () => {
+  await put(checkout, "package-lock.json", "{}\n".repeat(1000));
+  await put(checkout, "sub/Cargo.lock", "lock\n".repeat(1000));
+  await put(checkout, "src/app.js", "export const ok = true;\n");
+  const result = await run({ changedPaths: ["package-lock.json", "sub/Cargo.lock", "src/app.js"] });
+  assert.deepEqual(result.included, ["pull request", "diff", "file: src/app.js"]);
+  assert.deepEqual(result.dropped, ["package-lock.json: lockfile", "sub/Cargo.lock: lockfile"]);
+
+  await put(root, "secret.lock", "SECRET");
+  await symlink(join(root, "secret.lock"), join(checkout, "yarn.lock"));
+  await assert.rejects(run({ changedPaths: ["yarn.lock"] }), /refusing symlink: yarn\.lock/);
+});
