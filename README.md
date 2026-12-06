@@ -52,7 +52,12 @@ that trusts the calling repository.
 
 A private repository can run the review action itself with `call: antigravity`, on a self-hosted
 macOS runner whose user has signed Antigravity CLI (`agy`) in from the desktop, so the review is
-paid by that user's subscription and reads no key:
+paid by that user's subscription and reads no key.
+
+Sign `agy` in with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` when running multiple models in
+parallel. When `~/.gemini/antigravity-cli/antigravity-oauth-token` exists, it takes precedence over
+the login keychain: each model gets its own `0600` copy (removed on step exit) and the keychain is
+not linked, avoiding macOS Keychain write races during OAuth token refresh.
 
 ```yaml
 name: Gemini review
@@ -85,8 +90,9 @@ jobs:
           call: antigravity
 ```
 
-agy runs with a home directory of its own that holds only the review's settings and an agent whose
-one tool is `finish`, which returns the answer in the schema the API call uses (`--json-schema`).
+agy runs with a home directory of its own that holds only the review's settings, an agent whose
+one tool is `finish`, and either a copy of the runner's file-based OAuth token or a symlink to
+`Library/Keychains`. `finish` returns the answer in the schema the API call uses (`--json-schema`).
 agy still offers it `manage_task`, but any other tool step fails the run before anything is posted,
 as does a start without the review's settings and agent.
 

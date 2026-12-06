@@ -66,7 +66,7 @@ runs:
             [ "$HAS_KEY" = true ] || { echo "::error::The api call needs gemini-api-key."; exit 1; } ;;
           antigravity)
             [ "$VISIBILITY" = private ] || { echo "::error::The antigravity call reviews only private repositories; this one's visibility is '$VISIBILITY'."; exit 1; }
-            [ "$RUNNER_OS" = macOS ] || { echo "::error::The antigravity call needs a macOS runner, where agy's sign-in is in the user's login keychain."; exit 1; } ;;
+            [ "$RUNNER_OS" = macOS ] || { echo "::error::The antigravity call needs a macOS runner for agy's sign-in."; exit 1; } ;;
           *)
             echo "::error::call must be api or antigravity, not '$CALL'."; exit 1 ;;
         esac
@@ -257,11 +257,14 @@ runs:
         exit "$status"
 
     # agy reads its settings and agents from $HOME, so the job gives it a fresh one with only the
-    # review's: none of the user's settings, permission grants, rules or hooks apply. macOS finds the
-    # login keychain, which holds agy's sign-in, under $HOME/Library/Keychains, so that folder alone
-    # is linked to the user's. env -i leaves the job's token and whatever GITHUB_ENV set out of agy's
-    # process, and the empty working directory gives it no workspace files to load. Homebrew's agy
-    # wrapper sets AGY_CLI_DISABLE_AUTO_UPDATE, so it is passed here for an agy installed otherwise.
+    # review's: none of the user's settings, permission grants, rules or hooks apply. When the
+    # runner holds a file-based sign-in (~/.gemini/antigravity-cli/antigravity-oauth-token, made
+    # with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy), each model gets its own copy so parallel agy
+    # runs never race on macOS Keychain during OAuth token refresh. Otherwise, macOS finds the
+    # login keychain under $HOME/Library/Keychains, so that folder alone is linked to the user's.
+    # env -i leaves the job's token and whatever GITHUB_ENV set out of agy's process, and the empty
+    # working directory gives it no workspace files to load. Homebrew's agy wrapper sets
+    # AGY_CLI_DISABLE_AUTO_UPDATE, so it is passed here for an agy installed otherwise.
     - name: Ask models through Antigravity
       id: ask-agy
       if: ${{ inputs.call == 'antigravity' && steps.pack.outputs.head-moved != 'true' }}
@@ -273,10 +276,23 @@ runs:
         dir="$RUNNER_TEMP/gemini"
         home_base="$RUNNER_TEMP/gemini-home"
         work_base="$RUNNER_TEMP/gemini-work"
+        token_file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
         agy=$(command -v agy) || { echo "agy is not installed on this runner." > "$dir/call-failure.txt"; echo "::error::agy is not installed on this runner."; exit 1; }
-        [ -d "$HOME/Library/Keychains" ] || { echo "The runner's user has no login keychain for agy's sign-in." > "$dir/call-failure.txt"; echo "::error::$HOME/Library/Keychains is missing."; exit 1; }
+        use_file_token=0
+        if [ -f "$token_file" ] && [ -r "$token_file" ] && [ -s "$token_file" ]; then
+          use_file_token=1
+        elif [ -f "$token_file" ]; then
+          echo "The runner's agy token file is empty or unreadable." > "$dir/call-failure.txt"
+          echo "::error::$token_file exists but is empty or unreadable."
+          exit 1
+        elif [ ! -d "$HOME/Library/Keychains" ]; then
+          echo "The runner's user has no agy token file or login keychain for agy's sign-in." > "$dir/call-failure.txt"
+          echo "::error::Neither $token_file nor $HOME/Library/Keychains is present."
+          exit 1
+        fi
         rm -rf "$home_base" "$work_base" "$dir/models"
         mkdir -p "$home_base" "$work_base" "$dir/models"
+        trap 'rm -rf "$home_base"' EXIT
         # agy loads .agents/, AGENTS.md and GEMINI.md from every folder up to the repository's root.
         if git -C "$work_base" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
           echo "The runner's temporary folder is inside a git repository, whose agent files agy would load." > "$dir/call-failure.txt"
@@ -303,16 +319,27 @@ runs:
           m_work="$work_base/$idx"
           m_dir="$dir/models/$idx"
           (
-            mkdir -p "$m_home/Library" "$m_work" "$m_dir"
-            ln -s "$HOME/Library/Keychains" "$m_home/Library/Keychains"
+            mkdir -p "$m_home" "$m_work" "$m_dir"
             if ! AGY_HOME="$m_home" SYSTEM_FILE="$dir/system.md" MATERIAL_FILE="$dir/material.md" \
               MESSAGE_FILE="$m_dir/message.jsonl" SCHEMA_FILE="$m_dir/answer-schema.json" \
               node "$GITHUB_ACTION_PATH/agy.mjs" prepare; then
               echo "agy prepare failed for this model." > "$m_dir/call-failure.txt"
               exit 0
             fi
+            agy_env=(PATH=/usr/bin:/bin HOME="$m_home" AGY_CLI_DISABLE_AUTO_UPDATE=true)
+            if [ "$use_file_token" -eq 1 ]; then
+              if ! install -d -m 700 "$m_home/.gemini/antigravity-cli" \
+                || ! install -m 600 "$token_file" "$m_home/.gemini/antigravity-cli/antigravity-oauth-token"; then
+                echo "Could not copy the agy token file for this model." > "$m_dir/call-failure.txt"
+                exit 0
+              fi
+              agy_env+=(AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1)
+            else
+              mkdir -p "$m_home/Library"
+              ln -s "$HOME/Library/Keychains" "$m_home/Library/Keychains"
+            fi
             status=0
-            (cd "$m_work" && env -i PATH=/usr/bin:/bin HOME="$m_home" AGY_CLI_DISABLE_AUTO_UPDATE=true "$agy" \
+            (cd "$m_work" && env -i "${agy_env[@]}" "$agy" \
               --agent gemini-review --model "$model" --print-timeout 15m --disable-slash-commands \
               --input-format stream-json --output-format stream-json --json-schema "$m_dir/answer-schema.json" \
               < "$m_dir/message.jsonl" > "$m_dir/stream.jsonl") || status=$?
