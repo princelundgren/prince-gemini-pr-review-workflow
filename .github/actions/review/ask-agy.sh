@@ -87,7 +87,7 @@ for model in "${model_list[@]}"; do
       --agent gemini-review --model "$model" --print-timeout 15m --disable-slash-commands \
       --input-format stream-json --output-format stream-json --json-schema "$m_dir/answer-schema.json" \
       < "$m_dir/message.jsonl" > "$m_dir/stream.jsonl") || status=$?
-    STREAM_FILE="$m_dir/stream.jsonl" AGY_EXIT_STATUS="$status" \
+    AGY_MODEL="$model" STREAM_FILE="$m_dir/stream.jsonl" AGY_EXIT_STATUS="$status" \
       RESPONSE_FILE="$m_dir/response.txt" FAILURE_FILE="$m_dir/call-failure.txt" \
       node "$action_dir/agy.mjs" read || true
   ) &

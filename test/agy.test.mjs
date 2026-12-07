@@ -35,24 +35,105 @@ for (const [name, change] of /** @type {const} */ ([
 }
 
 test("readStream refuses a run with a tool step, even one that succeeded", () => {
-  const tool = { event: "step_update", step_update: { step_type: "tool", tool_name: "run_command", tool_info: { output: "secret" } } };
-  const outcome = readStream(stream(init, tool, success), 0);
+  const tool = { event: "step_update", step_update: { step_type: "tool", tool_name: "run_command", state: "DONE", tool_info: { output: "secret" } } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, tool, success), 0, { onDiagnostic: (line) => diagnostics.push(line) });
   assert.deepEqual(outcome, { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=tool tool_name=run_command state=DONE result_status=SUCCESS exit_status=0"]);
+  assert.doesNotMatch(diagnostics[0], /secret/);
 });
 
-test("readStream refuses a step type it doesn't know", () => {
+test("readStream still reports a tool call when the run then ends in ERROR", () => {
+  const tool = { event: "step_update", step_update: { step_type: "tool", tool_name: "manage_task" } };
+  const failed = { event: "result", result: { status: "ERROR", error: "denied" } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, tool, failed), 1, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(outcome, { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=tool tool_name=manage_task result_status=ERROR exit_status=1"]);
+});
+
+test("readStream reports the result status, not a tool call, when a non-tool unknown step accompanies ERROR", () => {
+  const errStep = { event: "step_update", step_update: { step_type: "error", state: "FAILED" } };
+  const failed = { event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED" } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, errStep, failed), 1, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(outcome, { ok: false, reason: "agy's run ended with status ERROR; the job log has its errors." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=error state=FAILED result_status=ERROR exit_status=1"]);
+});
+
+test("readStream reports missing result, not a tool call, when a non-tool unknown step has no result", () => {
+  const errStep = { event: "step_update", step_update: { step_type: "error" } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, errStep), 1, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(outcome, { ok: false, reason: "agy ended without a result (exit status 1); the job log has its errors." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=error result_status=<none> exit_status=1"]);
+});
+
+test("readStream refuses a step type it doesn't know on a successful run", () => {
   const browser = { event: "step_update", step_update: { step_type: "browser" } };
-  assert.equal(readStream(stream(init, browser, success), 0).ok, false);
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, browser, success), 0, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(outcome, { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=browser result_status=SUCCESS exit_status=0"]);
+});
+
+test("readStream sanitizes unexpected characters in diagnostic fields", () => {
+  const bad = { event: "step_update", step_update: { step_type: "tool", tool_name: "bad name\nsecret", state: "ok\x1b[31m" } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  readStream(stream(init, bad, success), 0, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=tool tool_name=<unexpected> state=<unexpected> result_status=SUCCESS exit_status=0"]);
+});
+
+test("readStream rejects an unexpected tool_name even on a non-tool step", () => {
+  for (const [step_update, endEvent, code, expectedStatus] of /** @type {const} */ ([
+    [{ step_type: "agent_response", tool_name: "run_command" }, success, 0, "SUCCESS"],
+    [{ step_type: "finish", tool_name: "run_command" }, success, 0, "SUCCESS"],
+    [{ step_type: "error", tool_name: "manage_task" }, { event: "result", result: { status: "ERROR" } }, 1, "ERROR"],
+  ])) {
+    /** @type {string[]} */
+    const diagnostics = [];
+    const outcome = readStream(stream(init, { event: "step_update", step_update }, endEvent), code, {
+      onDiagnostic: (line) => diagnostics.push(line),
+    });
+    assert.deepEqual(outcome, { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." });
+    assert.deepEqual(diagnostics, [
+      `agy rejected step: step_type=${step_update.step_type} tool_name=${step_update.tool_name} result_status=${expectedStatus} exit_status=${code}`,
+    ]);
+  }
 });
 
 test("readStream accepts the prompt, answer, checkpoint and finish steps", () => {
-  const steps = ["user_input", "agent_response", "checkpoint", "finish"].map((step_type) => ({ event: "step_update", step_update: { step_type } }));
+  const steps = [
+    { step_type: "user_input", tool_name: "" },
+    { step_type: "agent_response", tool_name: "" },
+    { step_type: "checkpoint" },
+    { step_type: "finish", tool_name: "finish" },
+  ].map((step_update) => ({ event: "step_update", step_update }));
   assert.equal(readStream(stream(init, ...steps, success), 0).ok, true);
 });
 
 test("readStream refuses a run that started a subagent", () => {
-  const subagent = { event: "step_update", step_update: { step_type: "agent_response", subagent_info: { subagents: [] } } };
-  assert.equal(readStream(stream(init, subagent, success), 0).ok, false);
+  const subagent = { event: "step_update", step_update: { step_type: "agent_response", subagent_info: { subagents: ["secret-agent"] } } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  assert.equal(readStream(stream(init, subagent, success), 0, { onDiagnostic: (line) => diagnostics.push(line) }).ok, false);
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=agent_response subagent=true result_status=SUCCESS exit_status=0"]);
+  assert.doesNotMatch(diagnostics[0], /secret-agent/);
+});
+
+test("readStream logs non-object step_update diagnostics and refuses the run", () => {
+  const malformed = { event: "step_update", step_update: null };
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, malformed, success), 0, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(outcome, { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_update=<non-object> result_status=SUCCESS exit_status=0"]);
 });
 
 test("readStream says agy needs signing in when the only event is an authentication error", () => {
@@ -105,8 +186,11 @@ test("readStream refuses output that isn't JSON lines, without quoting it", () =
 });
 
 test("readStream refuses an event it doesn't know", () => {
-  const outcome = readStream(stream(init, { event: "tool_call", name: "run_command" }, success), 0);
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, { event: "tool_call", name: "run_command" }, success), 0, { onDiagnostic: (line) => diagnostics.push(line) });
   assert.deepEqual(outcome, { ok: false, reason: "agy wrote an event the review doesn't know, so nothing it said is posted." });
+  assert.deepEqual(diagnostics, ["agy rejected unknown event: event=tool_call result_status=SUCCESS exit_status=0"]);
 });
 
 test("readStream refuses a successful result with only a free-text response", () => {
@@ -153,7 +237,7 @@ test("prepare writes the settings, the agent, the message and the API call's ans
   assert.deepEqual(JSON.parse(await readFile(schemaFile, "utf8")), requestBody.response_format.schema);
 });
 
-test("read writes the answer, or only the reason", async () => {
+test("read writes the answer, or only the reason and logs diagnostics to stderr", async () => {
   const paths = { streamFile: join(dir, "s"), responseFile: join(dir, "r"), failureFile: join(dir, "f") };
   await writeFile(paths.streamFile, stream(init, success));
   assert.equal(await read({ ...paths, exitStatus: 0 }), true);
@@ -164,4 +248,20 @@ test("read writes the answer, or only the reason", async () => {
   assert.equal(await read({ ...paths, exitStatus: 3 }), false);
   await assert.rejects(readFile(paths.responseFile));
   assert.match(await readFile(paths.failureFile, "utf8"), /exit status 3/);
+
+  const tool = { event: "step_update", step_update: { step_type: "tool", tool_name: "manage_task" } };
+  await writeFile(paths.streamFile, stream(init, tool, success));
+  /** @type {string[]} */
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    assert.equal(await read({ ...paths, exitStatus: 0, model: "gemini-4-neon-high" }), false);
+  } finally {
+    console.error = origError;
+  }
+  assert.deepEqual(logged, ["[gemini-4-neon-high] agy rejected step: step_type=tool tool_name=manage_task result_status=SUCCESS exit_status=0"]);
+  const failure = await readFile(paths.failureFile, "utf8");
+  assert.equal(failure, "agy took a step beyond answering, such as a tool call, so nothing it said is posted.");
+  assert.doesNotMatch(failure, /manage_task/);
 });
