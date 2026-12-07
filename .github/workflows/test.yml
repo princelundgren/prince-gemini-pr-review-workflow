@@ -331,6 +331,105 @@ jobs:
             bash -eo pipefail "$script"
           [ ! -e "$temp/gemini/call-failure.txt" ] || { echo "::error::File-token-only call failed: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
 
+          # Refreshed OAuth token is atomically written back only when token.expiry is strictly newer,
+          # and a single transient pre-session auth failure is retried once after re-copying the runner's token.
+          {
+            echo "#!$(command -v node)"
+            echo "const stateFile = '$temp/refresh-state.json';"
+            echo "const sharedTokenFile = '$user_home/.gemini/antigravity-cli/antigravity-oauth-token';"
+            cat <<'STUB'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+          state.calls += 1;
+          const tokenPath = path.join(process.env.HOME, ".gemini/antigravity-cli/antigravity-oauth-token");
+          state.seenTokens = state.seenTokens || [];
+          state.seenTokens.push(JSON.parse(fs.readFileSync(tokenPath, "utf8")).token.access_token);
+          if (state.mode === "failFirst" && state.calls === 1) {
+            if (state.siblingToken) fs.writeFileSync(sharedTokenFile, JSON.stringify(state.siblingToken), { mode: 0o600 });
+            fs.writeFileSync(stateFile, JSON.stringify(state));
+            process.stdout.write(JSON.stringify({ event: "result", result: { status: "ERROR", error: "authentication failed or timed out" } }) + "\n");
+            process.exit(1);
+          }
+          if (state.mode === "failAlways") {
+            fs.writeFileSync(stateFile, JSON.stringify(state));
+            process.stdout.write(JSON.stringify({ event: "result", result: { status: "ERROR", error: "authentication failed or timed out" } }) + "\n");
+            process.exit(1);
+          }
+          if (state.mode === "postInitError") {
+            fs.writeFileSync(stateFile, JSON.stringify(state));
+            const events = [
+              { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
+              { event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED" } },
+            ];
+            process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+            process.exit(1);
+          }
+          fs.writeFileSync(stateFile, JSON.stringify(state));
+          if (state.writeToken) {
+            fs.writeFileSync(tokenPath, JSON.stringify(state.writeToken), { mode: 0o600 });
+          }
+          const answer = {
+            summary: { critical: "None.", suggestions: "None.", nits: "None.", checked: "Checked." },
+            findings: [],
+          };
+          const events = [
+            { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
+            { event: "step_update", step_update: { step_type: "finish" } },
+            { event: "result", result: { status: "SUCCESS", response: "{}", structured_output: answer } },
+          ];
+          process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+          STUB
+          } > "$temp/bin/agy"
+          chmod +x "$temp/bin/agy"
+          printf '%s' '{"token":{"access_token":"old","refresh_token":"r1","expiry":"2026-12-07T18:00:00Z"}}' > "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
+          printf '%s' '{"calls":0,"mode":"failFirst","siblingToken":{"token":{"access_token":"from-sibling","refresh_token":"r1","expiry":"2026-12-07T18:30:00Z"}},"writeToken":{"token":{"access_token":"new","refresh_token":"r1","expiry":"2026-12-07T19:00:00Z"}}}' > "$temp/refresh-state.json"
+          AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"
+          [ ! -e "$temp/gemini/call-failure.txt" ] || { echo "::error::Auth-retry call failed: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const [stateFile, tokenFile] = process.argv.slice(1);
+            const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+            assert.equal(state.calls, 2);
+            assert.deepEqual(state.seenTokens, ["old", "from-sibling"]);
+            assert.equal(JSON.parse(fs.readFileSync(tokenFile, "utf8")).token.access_token, "new");
+            assert.equal(fs.lstatSync(tokenFile).mode & 0o777, 0o600);
+          ' "$temp/refresh-state.json" "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
+
+          # Older, equal, or malformed/incomplete token payloads never overwrite a valid runner token file.
+          for payload in \
+            '{"token":{"access_token":"stale","refresh_token":"r1","expiry":"2026-12-07T17:00:00Z"}}' \
+            '{"token":{"access_token":"same-exp","refresh_token":"r1","expiry":"2026-12-07T19:00:00Z"}}' \
+            '{"token":{"access_token":"no-refresh","refresh_token":"","expiry":"2026-12-07T20:00:00Z"}}' \
+            '{"token":{"access_token":"num-exp","refresh_token":"r1","expiry":9999}}'; do
+            printf '{"calls":0,"mode":"ok","writeToken":%s}' "$payload" > "$temp/refresh-state.json"
+            AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+              bash -eo pipefail "$script"
+            node -e '
+              const assert = require("node:assert/strict");
+              const fs = require("node:fs");
+              assert.equal(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).token.access_token, "new");
+            ' "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
+          done
+
+          # Persistent pre-session auth failure stops after 1 retry (2 calls total) and writes call-failure.txt.
+          printf '%s' '{"calls":0,"mode":"failAlways"}' > "$temp/refresh-state.json"
+          AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"
+          grep -q "isn't signed in" "$temp/gemini/call-failure.txt" || { echo "::error::Persistent auth failure missing notice."; exit 1; }
+          node -e 'const assert = require("node:assert/strict"), fs = require("node:fs"); assert.equal(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).calls, 2);' "$temp/refresh-state.json"
+          rm -f "$temp/gemini/call-failure.txt"
+
+          # Post-init non-auth failure is never retried (1 call total).
+          printf '%s' '{"calls":0,"mode":"postInitError"}' > "$temp/refresh-state.json"
+          AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script"
+          grep -q "status ERROR" "$temp/gemini/call-failure.txt" || { echo "::error::Post-init error missing notice."; exit 1; }
+          node -e 'const assert = require("node:assert/strict"), fs = require("node:fs"); assert.equal(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).calls, 1);' "$temp/refresh-state.json"
+          rm -f "$temp/gemini/call-failure.txt"
+
           # Empty token file: fails fast rather than silently falling back to Keychain.
           : > "$user_home/.gemini/antigravity-cli/antigravity-oauth-token"
           if MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
