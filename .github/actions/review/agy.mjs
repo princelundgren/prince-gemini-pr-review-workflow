@@ -58,17 +58,55 @@ export async function prepare({ home, systemFile, materialFile, messageFile, sch
 /** @param {unknown} value @returns {value is Record<string, any>} */
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
+const SAFE_IDENT = /^[A-Za-z0-9_.:-]{1,64}$/;
+/** @param {unknown} value */
+const safeIdent = (value) => {
+  if (value == null) return "<none>";
+  return typeof value === "string" && SAFE_IDENT.test(value) ? value : "<unexpected>";
+};
+
+/** @param {Record<string, any>} step */
+const hasUnexpectedToolName = (step) =>
+  step.tool_name != null &&
+  step.tool_name !== "" &&
+  !(step.step_type === "finish" && step.tool_name === "finish");
+
+/**
+ * Formats a safe, bounded diagnostic summary of a rejected `step_update` event for the job log.
+ * Never quotes model text, tool arguments, tool outputs, or raw payloads.
+ * @param {Record<string, any>} event
+ * @param {Record<string, any> | undefined} result
+ * @param {number} exitStatus
+ */
+function describeRejectedStep(event, result, exitStatus) {
+  const step = event.step_update;
+  if (!isRecord(step)) {
+    return `agy rejected step: step_update=<non-object> result_status=${safeIdent(result?.status)} exit_status=${exitStatus}`;
+  }
+  const parts = [
+    `step_type=${safeIdent(step.step_type)}`,
+    ...(step.tool_name != null && step.tool_name !== "" ? [`tool_name=${safeIdent(step.tool_name)}`] : []),
+    ...(step.state != null && step.state !== "" ? [`state=${safeIdent(step.state)}`] : []),
+    ...(step.subagent_info != null ? ["subagent=true"] : []),
+    `result_status=${safeIdent(result?.status)}`,
+    `exit_status=${exitStatus}`,
+  ];
+  return `agy rejected step: ${parts.join(" ")}`;
+}
+
 /**
  * Checks agy's stream-json output and takes the answer from it: `structured_output`, the answer `finish` held to
  * the schema, as JSON. A failure reason is the action's own text and never quotes the stream, so nothing the
  * model wrote reaches it. `init.tools` lists every tool agy has, not the agent's, so a tool call shows only in the
- * steps: any step but a prompt, an answer, a checkpoint or the finish that returns the answer fails the run, as
- * does any event but init, step_update and result.
+ * steps: a tool or subagent step fails the run immediately, any other step outside `QUIET_STEP_TYPES` fails a
+ * successful run (while letting a non-SUCCESS result report its own status), and any unknown event fails the run.
  * @param {string} stream agy's stdout, one JSON event per line
  * @param {number} exitStatus agy's exit status
+ * @param {{ onDiagnostic?: (line: string) => void }} [options]
  * @returns {{ ok: true, response: string } | { ok: false, reason: string }}
  */
-export function readStream(stream, exitStatus) {
+export function readStream(stream, exitStatus, options = {}) {
+  const { onDiagnostic } = options;
   /** @type {Record<string, any>[]} */
   const events = [];
   for (const line of stream.split("\n")) {
@@ -98,18 +136,35 @@ export function readStream(stream, exitStatus) {
   if (inits.length !== 1 || init.permission_mode !== LOCKED_PERMISSION_MODE || init.agent !== AGENT) {
     return { ok: false, reason: "agy didn't start with the review's lockdown (its own agent and settings), so nothing it said is posted." };
   }
-  if (events.some((event) => !KNOWN_EVENTS.has(event.event))) {
+  const unknownEvent = events.find((event) => !KNOWN_EVENTS.has(event.event));
+  if (unknownEvent) {
+    onDiagnostic?.(`agy rejected unknown event: event=${safeIdent(unknownEvent.event)} result_status=${safeIdent(result?.status)} exit_status=${exitStatus}`);
     return { ok: false, reason: "agy wrote an event the review doesn't know, so nothing it said is posted." };
   }
-  const actedBeyondText = events.some(
-    (event) => event.event === "step_update" &&
-      (!isRecord(event.step_update) || !QUIET_STEP_TYPES.has(event.step_update.step_type) || event.step_update.subagent_info != null),
+  const toolOrSubagentStep = events.find(
+    (event) => event.event === "step_update" && isRecord(event.step_update) &&
+      (event.step_update.step_type === "tool" || hasUnexpectedToolName(event.step_update) || event.step_update.subagent_info != null),
   );
-  if (actedBeyondText) return { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." };
-  if (!isRecord(result)) return { ok: false, reason: `agy ended without a result (exit status ${exitStatus}); the job log has its errors.` };
+  if (toolOrSubagentStep) {
+    onDiagnostic?.(describeRejectedStep(toolOrSubagentStep, result, exitStatus));
+    return { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." };
+  }
+  const otherUnknownStep = events.find(
+    (event) => event.event === "step_update" &&
+      (!isRecord(event.step_update) || !QUIET_STEP_TYPES.has(event.step_update.step_type)),
+  );
+  if (!isRecord(result)) {
+    if (otherUnknownStep) onDiagnostic?.(describeRejectedStep(otherUnknownStep, result, exitStatus));
+    return { ok: false, reason: `agy ended without a result (exit status ${exitStatus}); the job log has its errors.` };
+  }
   if (result.status !== "SUCCESS") {
+    if (otherUnknownStep) onDiagnostic?.(describeRejectedStep(otherUnknownStep, result, exitStatus));
     const status = typeof result.status === "string" && /^[A-Z_]{1,20}$/.test(result.status) ? result.status : "unknown";
     return { ok: false, reason: `agy's run ended with status ${status}; the job log has its errors.` };
+  }
+  if (otherUnknownStep) {
+    onDiagnostic?.(describeRejectedStep(otherUnknownStep, result, exitStatus));
+    return { ok: false, reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted." };
   }
   if (exitStatus !== 0) return { ok: false, reason: `agy exited with status ${exitStatus} after its result; the job log has its errors.` };
   if (!isRecord(result.structured_output)) {
@@ -120,11 +175,14 @@ export function readStream(stream, exitStatus) {
 
 /**
  * Reads the stream file and writes either the answer to `responseFile` or the failure reason to `failureFile`.
- * @param {{ streamFile: string, exitStatus: number, responseFile: string, failureFile: string }} input
+ * @param {{ streamFile: string, exitStatus: number, responseFile: string, failureFile: string, model?: string }} input
  * @returns {Promise<boolean>} whether there is an answer
  */
-export async function read({ streamFile, exitStatus, responseFile, failureFile }) {
-  const outcome = readStream(await readFile(streamFile, "utf8"), exitStatus);
+export async function read({ streamFile, exitStatus, responseFile, failureFile, model }) {
+  const prefix = model ? `[${safeIdent(model)}] ` : "";
+  const outcome = readStream(await readFile(streamFile, "utf8"), exitStatus, {
+    onDiagnostic: (line) => console.error(`${prefix}${line}`),
+  });
   if (outcome.ok) await writeFile(responseFile, outcome.response);
   else await writeFile(failureFile, outcome.reason);
   return outcome.ok;
@@ -159,6 +217,7 @@ async function main() {
       exitStatus: exitStatus(required("AGY_EXIT_STATUS")),
       responseFile: required("RESPONSE_FILE"),
       failureFile: required("FAILURE_FILE"),
+      model: process.env.AGY_MODEL,
     });
     process.exitCode = ok ? 0 : 1;
   } else {
