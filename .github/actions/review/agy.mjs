@@ -8,8 +8,9 @@ export const AGENT = "gemini-review";
 // strict, not agy's default request-review, so init showing it proves the review's settings were read.
 const LOCKED_PERMISSION_MODE = "strict";
 const KNOWN_EVENTS = new Set(["init", "step_update", "result"]);
-// `finish` is the step that hands back the answer in the shape `--json-schema` sets.
-const QUIET_STEP_TYPES = new Set(["user_input", "agent_response", "checkpoint", "finish"]);
+// `finish` is the step that hands back the answer in the shape `--json-schema` sets;
+// `error_message` can appear when agy recovers from a transient error before finishing with SUCCESS.
+const QUIET_STEP_TYPES = new Set(["user_input", "agent_response", "checkpoint", "finish", "error_message"]);
 
 /**
  * The agent file agy runs the review as: only the `finish` tool, with the review prompt as its instructions.

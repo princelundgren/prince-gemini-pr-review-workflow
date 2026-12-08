@@ -94,6 +94,7 @@ test("readStream rejects an unexpected tool_name even on a non-tool step", () =>
   for (const [step_update, endEvent, code, expectedStatus] of /** @type {const} */ ([
     [{ step_type: "agent_response", tool_name: "run_command" }, success, 0, "SUCCESS"],
     [{ step_type: "finish", tool_name: "run_command" }, success, 0, "SUCCESS"],
+    [{ step_type: "error_message", tool_name: "run_command" }, success, 0, "SUCCESS"],
     [{ step_type: "error", tool_name: "manage_task" }, { event: "result", result: { status: "ERROR" } }, 1, "ERROR"],
   ])) {
     /** @type {string[]} */
@@ -108,14 +109,33 @@ test("readStream rejects an unexpected tool_name even on a non-tool step", () =>
   }
 });
 
-test("readStream accepts the prompt, answer, checkpoint and finish steps", () => {
+test("readStream accepts the prompt, answer, checkpoint, finish and recovered error_message steps", () => {
   const steps = [
     { step_type: "user_input", tool_name: "" },
     { step_type: "agent_response", tool_name: "" },
     { step_type: "checkpoint" },
+    { step_type: "error_message", state: "DONE" },
     { step_type: "finish", tool_name: "finish" },
   ].map((step_update) => ({ event: "step_update", step_update }));
-  assert.equal(readStream(stream(init, ...steps, success), 0).ok, true);
+  /** @type {string[]} */
+  const diagnostics = [];
+  assert.deepEqual(readStream(stream(init, ...steps, success), 0, { onDiagnostic: (line) => diagnostics.push(line) }), {
+    ok: true,
+    response: '{"summary":{}}',
+  });
+  assert.deepEqual(diagnostics, []);
+});
+
+test("readStream still reports ERROR when error_message accompanies a failed result", () => {
+  const errMsg = { event: "step_update", step_update: { step_type: "error_message", state: "DONE" } };
+  const failed = { event: "result", result: { status: "ERROR", error: "transient" } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  assert.deepEqual(readStream(stream(init, errMsg, failed), 1, { onDiagnostic: (line) => diagnostics.push(line) }), {
+    ok: false,
+    reason: "agy's run ended with status ERROR; the job log has its errors.",
+  });
+  assert.deepEqual(diagnostics, []);
 });
 
 test("readStream refuses a run that started a subagent", () => {
