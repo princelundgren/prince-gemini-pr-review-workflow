@@ -13,6 +13,7 @@ inputs:
   models:
     description: >-
       Comma-separated Antigravity model IDs to run in parallel and merge into one review.
+    # External dispatchers read inputs.models.default directly; keep this key path and comma-separated format.
     default: gemini-4-neon-xhigh,gemini-4-carbon-high
   gemini-api-key:
     description: The Gemini API key, for the api call.
@@ -93,6 +94,7 @@ runs:
     # actions/checkout places a repository only under $GITHUB_WORKSPACE, which is the pull
     # request's checkout, so plain git fetches the pinned commit into $RUNNER_TEMP. Dependabot can't
     # see this pin: move it with that repository's release tag when the shared prompt changes.
+    # External dispatchers also read runs.steps[].env.CLAUDE_PROMPT_SHA directly; keep one 40-char SHA here.
     - name: Check out the shared prompt and skill
       shell: bash
       env:
