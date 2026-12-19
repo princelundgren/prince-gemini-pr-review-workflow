@@ -56,12 +56,22 @@ test("readStream still reports a tool call when the run then ends in ERROR", () 
 
 test("readStream reports the result status, not a tool call, when a non-tool unknown step accompanies ERROR", () => {
   const errStep = { event: "step_update", step_update: { step_type: "error", state: "FAILED" } };
-  const failed = { event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED" } };
+  const failed = { event: "result", result: { status: "ERROR", error: "INTERNAL" } };
   /** @type {string[]} */
   const diagnostics = [];
   const outcome = readStream(stream(init, errStep, failed), 1, { onDiagnostic: (line) => diagnostics.push(line) });
   assert.deepEqual(outcome, { ok: false, reason: "agy's run ended with status ERROR; the job log has its errors." });
   assert.deepEqual(diagnostics, ["agy rejected step: step_type=error state=FAILED result_status=ERROR exit_status=1"]);
+});
+
+test("readStream reports the canned quota notice, not a tool call, when a non-tool unknown step accompanies RESOURCE_EXHAUSTED", () => {
+  const errStep = { event: "step_update", step_update: { step_type: "error", state: "FAILED" } };
+  const failed = { event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED" } };
+  /** @type {string[]} */
+  const diagnostics = [];
+  const outcome = readStream(stream(init, errStep, failed), 3, { onDiagnostic: (line) => diagnostics.push(line) });
+  assert.deepEqual(outcome, { ok: false, reason: "agy hit its quota limit; the job log has its errors." });
+  assert.deepEqual(diagnostics, ["agy rejected step: step_type=error state=FAILED result_status=ERROR exit_status=3"]);
 });
 
 test("readStream reports missing result, not a tool call, when a non-tool unknown step has no result", () => {
@@ -171,6 +181,145 @@ test("readStream names a status agy reports, and nothing else from the result", 
   const ended = { event: "result", result: { status: "ERROR", error: "quota", response: "model text" } };
   const outcome = readStream(stream(init, ended), 1);
   assert.deepEqual(outcome, { ok: false, reason: "agy's run ended with status ERROR; the job log has its errors." });
+});
+
+test("readStream classifies structured AGY_ERROR RESOURCE_EXHAUSTED on stderr with reset duration", () => {
+  const ended = { event: "result", result: { status: "ERROR", error: "upstream failure" } };
+  const stderr = [
+    "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m52s.",
+    'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m52s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"req-1"}',
+  ].join("\n");
+  assert.deepEqual(readStream(stream(init, ended), 3, { stderr }), {
+    ok: false,
+    reason: "agy hit its quota limit (resets in 4m52s); the job log has its errors.",
+  });
+});
+
+test("readStream classifies HTTP 429 and gRPC code 8 AGY_ERROR lines without reset duration", () => {
+  const ended = { event: "result", result: { status: "ERROR" } };
+  for (const agyError of [
+    { error_code: 429, code_kind: "http" },
+    { error_code: 429 },
+    { error_code: 8, code_kind: "grpc" },
+  ]) {
+    assert.deepEqual(readStream(stream(init, ended), 3, { stderr: `AGY_ERROR: ${JSON.stringify(agyError)}\n` }), {
+      ok: false,
+      reason: "agy hit its quota limit; the job log has its errors.",
+    });
+  }
+});
+
+test("readStream classifies quota messages in result.error without stderr", () => {
+  const withReset = {
+    event: "result",
+    result: {
+      status: "ERROR",
+      error: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 151h25m37s.",
+    },
+  };
+  assert.deepEqual(readStream(stream(init, withReset), 3), {
+    ok: false,
+    reason: "agy hit its quota limit (resets in 151h25m37s); the job log has its errors.",
+  });
+
+  const thirdParty = { event: "result", result: { status: "ERROR", error: "third-party quota reached" } };
+  assert.deepEqual(readStream(stream(init, thirdParty), 3), {
+    ok: false,
+    reason: "agy hit its quota limit; the job log has its errors.",
+  });
+});
+
+test("readStream does not misclassify OS disk quota errors as model quota exhaustion", () => {
+  const ended = { event: "result", result: { status: "ERROR", error: "write /tmp/x: disk quota exceeded" } };
+  assert.deepEqual(readStream(stream(init, ended), 1), {
+    ok: false,
+    reason: "agy's run ended with status ERROR; the job log has its errors.",
+  });
+});
+
+test("readStream never quotes raw quota error text and drops overlong reset durations", () => {
+  const ended = { event: "result", result: { status: "ERROR", error: "upstream" } };
+  const malicious = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","short_error":"@everyone #123 <img src=x> Resets in 5m; <script>alert(1)</script>"}';
+  assert.deepEqual(readStream(stream(init, ended), 3, { stderr: malicious }), {
+    ok: false,
+    reason: "agy hit its quota limit (resets in 5m); the job log has its errors.",
+  });
+
+  const overlong = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","short_error":"Resets in 9999999999999999999999999s"}';
+  assert.deepEqual(readStream(stream(init, ended), 3, { stderr: overlong }), {
+    ok: false,
+    reason: "agy hit its quota limit; the job log has its errors.",
+  });
+
+  const unsupportedTrailingUnit = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","short_error":"Resets in 1h 30min."}';
+  assert.deepEqual(readStream(stream(init, ended), 3, { stderr: unsupportedTrailingUnit }), {
+    ok: false,
+    reason: "agy hit its quota limit; the job log has its errors.",
+  });
+
+  const stderrQuotaWithResultReset = { event: "result", result: { status: "ERROR", error: "Too many requests. Resets in 4m52s." } };
+  assert.deepEqual(
+    readStream(stream(init, stderrQuotaWithResultReset), 3, { stderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n' }),
+    {
+      ok: false,
+      reason: "agy hit its quota limit (resets in 4m52s); the job log has its errors.",
+    },
+  );
+});
+
+test("readStream preserves lockdown, tool-call, SUCCESS, CANCELED, and last-AGY_ERROR precedence", () => {
+  const quotaStderr = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"Resets in 4m52s."}\n';
+
+  const tool = { event: "step_update", step_update: { step_type: "tool", tool_name: "run_command" } };
+  const failedQuota = { event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED" } };
+  assert.deepEqual(readStream(stream(init, tool, failedQuota), 3, { stderr: quotaStderr }), {
+    ok: false,
+    reason: "agy took a step beyond answering, such as a tool call, so nothing it said is posted.",
+  });
+
+  const badInit = { ...init, init: { ...init.init, permission_mode: "request-review" } };
+  assert.match(
+    /** @type {{ reason: string }} */ (readStream(stream(badInit, failedQuota), 3, { stderr: quotaStderr })).reason,
+    /lockdown/,
+  );
+
+  assert.deepEqual(readStream(stream(init, answer, success), 0, { stderr: quotaStderr }), {
+    ok: true,
+    response: '{"summary":{}}',
+  });
+
+  const canceled = { event: "result", result: { status: "CANCELED" } };
+  assert.deepEqual(readStream(stream(init, canceled), 1, { stderr: quotaStderr }), {
+    ok: false,
+    reason: "agy's run ended with status CANCELED; the job log has its errors.",
+  });
+
+  const recoveredThenInternal = `${quotaStderr}AGY_ERROR: {"status":"INTERNAL","error_code":500}\n`;
+  const failedInternal = { event: "result", result: { status: "ERROR", error: "internal failure" } };
+  assert.deepEqual(readStream(stream(init, failedInternal), 3, { stderr: recoveredThenInternal }), {
+    ok: false,
+    reason: "agy's run ended with status ERROR; the job log has its errors.",
+  });
+});
+
+test("readStream classifies pre-init and missing-result quota failures while keeping auth precedence", () => {
+  const quotaStderr = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"Resets in 2m10s."}\n';
+
+  const authFailed = { event: "result", result: { status: "ERROR", error: "authentication failed" } };
+  assert.match(
+    /** @type {{ reason: string }} */ (readStream(stream(authFailed), 1, { stderr: quotaStderr })).reason,
+    /isn't signed in/,
+  );
+
+  assert.deepEqual(readStream("", 3, { stderr: quotaStderr }), {
+    ok: false,
+    reason: "agy hit its quota limit (resets in 2m10s); the job log has its errors.",
+  });
+
+  assert.deepEqual(readStream(stream(init), 3, { stderr: quotaStderr }), {
+    ok: false,
+    reason: "agy hit its quota limit (resets in 2m10s); the job log has its errors.",
+  });
 });
 
 test("readStream doesn't quote a status that isn't one of agy's", () => {
@@ -284,4 +433,13 @@ test("read writes the answer, or only the reason and logs diagnostics to stderr"
   const failure = await readFile(paths.failureFile, "utf8");
   assert.equal(failure, "agy took a step beyond answering, such as a tool call, so nothing it said is posted.");
   assert.doesNotMatch(failure, /manage_task/);
+
+  const stderrFile = join(dir, "stderr.log");
+  await writeFile(paths.streamFile, stream(init, { event: "result", result: { status: "ERROR", error: "upstream" } }));
+  await writeFile(stderrFile, 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"Resets in 3m5s."}\n');
+  assert.equal(await read({ ...paths, exitStatus: 3, stderrFile }), false);
+  assert.equal(await readFile(paths.failureFile, "utf8"), "agy hit its quota limit (resets in 3m5s); the job log has its errors.");
+
+  assert.equal(await read({ ...paths, exitStatus: 3, stderrFile: join(dir, "missing-stderr.log") }), false);
+  assert.equal(await readFile(paths.failureFile, "utf8"), "agy's run ended with status ERROR; the job log has its errors.");
 });

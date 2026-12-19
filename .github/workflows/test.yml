@@ -360,10 +360,33 @@ jobs:
             fs.writeFileSync(stateFile, JSON.stringify(state));
             const events = [
               { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
-              { event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED" } },
+              { event: "result", result: { status: "ERROR", error: "INTERNAL" } },
             ];
             process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
             process.exit(1);
+          }
+          if (state.mode === "quotaError") {
+            fs.writeFileSync(stateFile, JSON.stringify(state));
+            const events = [
+              { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
+              { event: "result", result: { status: "ERROR", error: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m52s." } },
+            ];
+            process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+            process.stderr.write(
+              'error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m52s.\n' +
+              'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m52s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}\n',
+            );
+            process.exit(3);
+          }
+          if (state.mode === "quotaStderrOnly") {
+            fs.writeFileSync(stateFile, JSON.stringify(state));
+            const events = [
+              { event: "init", init: { permission_mode: "strict", agent: "gemini-review" } },
+              { event: "result", result: { status: "ERROR", error: "upstream failure" } },
+            ];
+            process.stdout.write(events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+            process.stderr.write('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}\n');
+            process.exit(3);
           }
           fs.writeFileSync(stateFile, JSON.stringify(state));
           if (state.writeToken) {
@@ -427,6 +450,23 @@ jobs:
           AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
             bash -eo pipefail "$script"
           grep -q "status ERROR" "$temp/gemini/call-failure.txt" || { echo "::error::Post-init error missing notice."; exit 1; }
+          node -e 'const assert = require("node:assert/strict"), fs = require("node:fs"); assert.equal(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).calls, 1);' "$temp/refresh-state.json"
+          rm -f "$temp/gemini/call-failure.txt"
+
+          # Quota exhaustion is reported with a canned notice (including bounded reset time), never retried, and still logged to stderr.
+          printf '%s' '{"calls":0,"mode":"quotaError"}' > "$temp/refresh-state.json"
+          AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script" 2> "$temp/quota-stderr.log"
+          grep -q "agy hit its quota limit (resets in 4m52s); the job log has its errors." "$temp/gemini/call-failure.txt" || { echo "::error::Quota error missing canned notice: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
+          grep -q 'AGY_ERROR:' "$temp/quota-stderr.log" || { echo "::error::Quota stderr was not replayed to job log."; exit 1; }
+          node -e 'const assert = require("node:assert/strict"), fs = require("node:fs"); assert.equal(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).calls, 1);' "$temp/refresh-state.json"
+          rm -f "$temp/gemini/call-failure.txt" "$temp/quota-stderr.log"
+
+          # Stderr-only AGY_ERROR RESOURCE_EXHAUSTED still produces the canned quota notice.
+          printf '%s' '{"calls":0,"mode":"quotaStderrOnly"}' > "$temp/refresh-state.json"
+          AGY_AUTH_RETRY_DELAY_SECONDS=0 MODELS="gemini-4-neon-high" PATH="$temp/bin:$PATH" HOME="$user_home" RUNNER_TEMP="$temp" GITHUB_ACTION_PATH="$PWD/.github/actions/review" \
+            bash -eo pipefail "$script" 2> /dev/null
+          grep -q "agy hit its quota limit; the job log has its errors." "$temp/gemini/call-failure.txt" || { echo "::error::Stderr-only quota error missing canned notice: $(cat "$temp/gemini/call-failure.txt")"; exit 1; }
           node -e 'const assert = require("node:assert/strict"), fs = require("node:fs"); assert.equal(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).calls, 1);' "$temp/refresh-state.json"
           rm -f "$temp/gemini/call-failure.txt"
 

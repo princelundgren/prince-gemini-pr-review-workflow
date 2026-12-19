@@ -91,10 +91,13 @@ for model in "${model_list[@]}"; do
       (cd "$m_work" && env -i "${agy_env[@]}" "$agy" \
         --agent gemini-review --model "$model" --print-timeout 15m --disable-slash-commands \
         --input-format stream-json --output-format stream-json --json-schema "$m_dir/answer-schema.json" \
-        < "$m_dir/message.jsonl" > "$m_dir/stream.jsonl") || status=$?
+        < "$m_dir/message.jsonl" > "$m_dir/stream.jsonl" 2> "$m_dir/stderr.log") || status=$?
+      if [ -s "$m_dir/stderr.log" ]; then
+        cat "$m_dir/stderr.log" >&2
+      fi
       read_ok=0
-      AGY_MODEL="$model" STREAM_FILE="$m_dir/stream.jsonl" AGY_EXIT_STATUS="$status" \
-        RESPONSE_FILE="$m_dir/response.txt" FAILURE_FILE="$m_dir/call-failure.txt" \
+      AGY_MODEL="$model" STREAM_FILE="$m_dir/stream.jsonl" STDERR_FILE="$m_dir/stderr.log" \
+        AGY_EXIT_STATUS="$status" RESPONSE_FILE="$m_dir/response.txt" FAILURE_FILE="$m_dir/call-failure.txt" \
         node "$action_dir/agy.mjs" read || read_ok=$?
       if [ "$read_ok" -eq 0 ]; then
         if [ "$use_file_token" -eq 1 ] && [ -f "$m_token" ] && [ -s "$m_token" ]; then
@@ -146,7 +149,7 @@ for model in "${model_list[@]}"; do
       # token file in case another runner slot refreshed it in the meantime.
       if [ "$attempt" -eq 1 ] && [ -f "$m_dir/call-failure.txt" ] \
         && grep -q "isn't signed in" "$m_dir/call-failure.txt"; then
-        rm -f "$m_dir/call-failure.txt" "$m_dir/response.txt" "$m_dir/stream.jsonl"
+        rm -f "$m_dir/call-failure.txt" "$m_dir/response.txt" "$m_dir/stream.jsonl" "$m_dir/stderr.log"
         sleep "${AGY_AUTH_RETRY_DELAY_SECONDS:-2}"
         if [ "$use_file_token" -eq 1 ] && [ -f "$token_file" ] && [ -s "$token_file" ]; then
           install -m 600 "$token_file" "$m_token" || true
