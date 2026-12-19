@@ -60,11 +60,75 @@ export async function prepare({ home, systemFile, materialFile, messageFile, sch
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
 const SAFE_IDENT = /^[A-Za-z0-9_.:-]{1,64}$/;
+const QUOTA_ERROR_PATTERN = /\bRESOURCE_EXHAUSTED\b|\b(?:individual|third-party|model)\s+quota\s+reached\b|\bquota\s+exhausted\b/i;
+const RESET_DURATION_PATTERN = /\bResets in (\d+[dhms](?: ?\d+[dhms]){0,3})\b(?! ?\d)/i;
+const MAX_RESET_DURATION_LENGTH = 24;
 /** @param {unknown} value */
 const safeIdent = (value) => {
   if (value == null) return "<none>";
   return typeof value === "string" && SAFE_IDENT.test(value) ? value : "<unexpected>";
 };
+
+/**
+ * Extracts a bounded, sanitized reset duration token (for example `4m52s` or `151h25m37s`) from an error message.
+ * Only digits, unit letters (`d`/`h`/`m`/`s`), and single spaces are accepted.
+ * @param {unknown} text
+ * @returns {string | undefined}
+ */
+function extractResetDuration(text) {
+  if (typeof text !== "string") return undefined;
+  const match = RESET_DURATION_PATTERN.exec(text);
+  if (!match) return undefined;
+  const duration = match[1].toLowerCase();
+  return duration.length <= MAX_RESET_DURATION_LENGTH ? duration : undefined;
+}
+
+/**
+ * Returns the last structured `AGY_ERROR: {...}` JSON object written by agy to stderr, if any.
+ * @param {string | undefined} stderr
+ * @returns {Record<string, any> | undefined}
+ */
+function parseLastAgyError(stderr) {
+  if (typeof stderr !== "string" || stderr === "") return undefined;
+  /** @type {Record<string, any> | undefined} */
+  let last;
+  for (const rawLine of stderr.split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("AGY_ERROR:")) continue;
+    try {
+      const parsed = JSON.parse(line.slice("AGY_ERROR:".length).trim());
+      if (isRecord(parsed)) last = parsed;
+    } catch {
+      // Ignore malformed AGY_ERROR lines.
+    }
+  }
+  return last;
+}
+
+/**
+ * Returns a canned quota-exhausted notice when agy failed with RESOURCE_EXHAUSTED / HTTP 429
+ * (either in stderr's last `AGY_ERROR` JSON object or in `result.error`), without quoting raw text.
+ * @param {Record<string, any> | undefined} result
+ * @param {string | undefined} stderr
+ * @returns {string | undefined}
+ */
+function quotaFailureReason(result, stderr) {
+  const agyError = parseLastAgyError(stderr);
+  const agyErrorIsQuota =
+    agyError != null &&
+    (agyError.status === "RESOURCE_EXHAUSTED" ||
+      (agyError.error_code === 429 && (agyError.code_kind === "http" || agyError.code_kind == null)) ||
+      (agyError.error_code === 8 && agyError.code_kind === "grpc"));
+  const resultErrorText = isRecord(result) && typeof result.error === "string" ? result.error : undefined;
+  const resultErrorIsQuota = resultErrorText != null && QUOTA_ERROR_PATTERN.test(resultErrorText);
+  if (!agyErrorIsQuota && !resultErrorIsQuota) return undefined;
+  const resetIn =
+    (agyErrorIsQuota ? extractResetDuration(agyError.short_error) : undefined) ??
+    extractResetDuration(resultErrorText);
+  return resetIn
+    ? `agy hit its quota limit (resets in ${resetIn}); the job log has its errors.`
+    : "agy hit its quota limit; the job log has its errors.";
+}
 
 /** @param {Record<string, any>} step */
 const hasUnexpectedToolName = (step) =>
@@ -103,11 +167,11 @@ function describeRejectedStep(event, result, exitStatus) {
  * successful run (while letting a non-SUCCESS result report its own status), and any unknown event fails the run.
  * @param {string} stream agy's stdout, one JSON event per line
  * @param {number} exitStatus agy's exit status
- * @param {{ onDiagnostic?: (line: string) => void }} [options]
+ * @param {{ onDiagnostic?: (line: string) => void, stderr?: string }} [options]
  * @returns {{ ok: true, response: string } | { ok: false, reason: string }}
  */
 export function readStream(stream, exitStatus, options = {}) {
-  const { onDiagnostic } = options;
+  const { onDiagnostic, stderr } = options;
   /** @type {Record<string, any>[]} */
   const events = [];
   for (const line of stream.split("\n")) {
@@ -131,6 +195,10 @@ export function readStream(stream, exitStatus, options = {}) {
   if (!isRecord(init)) {
     if (isRecord(result) && typeof result.error === "string" && /authentication/i.test(result.error)) {
       return { ok: false, reason: "agy isn't signed in on this runner: the maintainer signs it in again from the runner's desktop." };
+    }
+    if (!isRecord(result) || result.status === "ERROR") {
+      const quotaReason = quotaFailureReason(result, stderr);
+      if (quotaReason) return { ok: false, reason: quotaReason };
     }
     return { ok: false, reason: `agy stopped before it started a session (exit status ${exitStatus}); the job log has its errors.` };
   }
@@ -156,10 +224,16 @@ export function readStream(stream, exitStatus, options = {}) {
   );
   if (!isRecord(result)) {
     if (otherUnknownStep) onDiagnostic?.(describeRejectedStep(otherUnknownStep, result, exitStatus));
+    const quotaReason = quotaFailureReason(undefined, stderr);
+    if (quotaReason) return { ok: false, reason: quotaReason };
     return { ok: false, reason: `agy ended without a result (exit status ${exitStatus}); the job log has its errors.` };
   }
   if (result.status !== "SUCCESS") {
     if (otherUnknownStep) onDiagnostic?.(describeRejectedStep(otherUnknownStep, result, exitStatus));
+    if (result.status === "ERROR") {
+      const quotaReason = quotaFailureReason(result, stderr);
+      if (quotaReason) return { ok: false, reason: quotaReason };
+    }
     const status = typeof result.status === "string" && /^[A-Z_]{1,20}$/.test(result.status) ? result.status : "unknown";
     return { ok: false, reason: `agy's run ended with status ${status}; the job log has its errors.` };
   }
@@ -176,13 +250,22 @@ export function readStream(stream, exitStatus, options = {}) {
 
 /**
  * Reads the stream file and writes either the answer to `responseFile` or the failure reason to `failureFile`.
- * @param {{ streamFile: string, exitStatus: number, responseFile: string, failureFile: string, model?: string }} input
+ * @param {{ streamFile: string, exitStatus: number, responseFile: string, failureFile: string, model?: string, stderrFile?: string }} input
  * @returns {Promise<boolean>} whether there is an answer
  */
-export async function read({ streamFile, exitStatus, responseFile, failureFile, model }) {
+export async function read({ streamFile, exitStatus, responseFile, failureFile, model, stderrFile }) {
   const prefix = model ? `[${safeIdent(model)}] ` : "";
+  let stderr = "";
+  if (stderrFile) {
+    try {
+      stderr = await readFile(stderrFile, "utf8");
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== "ENOENT") throw error;
+    }
+  }
   const outcome = readStream(await readFile(streamFile, "utf8"), exitStatus, {
     onDiagnostic: (line) => console.error(`${prefix}${line}`),
+    stderr,
   });
   if (outcome.ok) await writeFile(responseFile, outcome.response);
   else await writeFile(failureFile, outcome.reason);
@@ -219,6 +302,7 @@ async function main() {
       responseFile: required("RESPONSE_FILE"),
       failureFile: required("FAILURE_FILE"),
       model: process.env.AGY_MODEL,
+      stderrFile: process.env.STDERR_FILE,
     });
     process.exitCode = ok ? 0 : 1;
   } else {
