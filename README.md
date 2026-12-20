@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A GitHub Actions workflow and composite action that reviews pull requests across
-configured Antigravity models (by default `gemini-4-neon-xhigh,gemini-4-carbon-high`; comma-separated multi-model
+configured Antigravity models (by default `gemini-4-neon-xhigh`; comma-separated multi-model
 lists run in parallel and merge into one review) using
 the same review checklist as [`prince-claude-pr-review-workflow`](https://github.com/princelundgren/prince-claude-pr-review-workflow)
 and posts one combined comment review (`## AI review of <sha>`) listing the models used.
@@ -55,11 +55,10 @@ A private repository can run the review action itself with `call: antigravity`, 
 macOS runner whose user has signed Antigravity CLI (`agy`) in from the desktop, so the review is
 paid by that user's subscription and reads no key.
 
-Sign `agy` in with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` (required for the default multi-model
-configuration, or whenever running multiple models in parallel). When
-`~/.gemini/antigravity-cli/antigravity-oauth-token` exists, it takes precedence over the login
-keychain: each model gets its own `0600` copy (removed on step exit) and the keychain is not
-linked, avoiding macOS Keychain write races during OAuth token refresh.
+Sign `agy` in with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` when running multiple models in
+parallel. When `~/.gemini/antigravity-cli/antigravity-oauth-token` exists, it takes precedence over
+the login keychain: each model gets its own `0600` copy (removed on step exit) and the keychain is
+not linked, avoiding macOS Keychain write races during OAuth token refresh.
 
 ```yaml
 name: Gemini review
