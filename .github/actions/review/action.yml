@@ -14,7 +14,7 @@ inputs:
     description: >-
       Comma-separated Antigravity model IDs to run in parallel and merge into one review.
     # External dispatchers read inputs.models.default directly; keep this key path and comma-separated format.
-    default: gemini-4-neon-xhigh
+    default: gemini-4-neon-high
   gemini-api-key:
     description: The Gemini API key, for the api call.
     default: ''
