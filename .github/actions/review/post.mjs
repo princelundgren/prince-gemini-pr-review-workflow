@@ -121,12 +121,13 @@ export function reviewBody({ sha, modelsLine, answer, inBody, dropped, diffCut }
 export function failureBody(sha, reason, raw, modelsLine) {
   const lines = [heading(sha), ...(modelsLine ? ["", modelsLine] : []), "", reason];
   if (raw !== "") {
-    const longestRun = longestBacktickRun(raw);
-    const fence = "`".repeat(Math.max(3, longestRun + 1));
     let end = MAX_RAW_CHARACTERS;
     const last = raw.charCodeAt(end - 1);
     if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-    lines.push("", fence, raw.slice(0, end), fence);
+    const excerpt = raw.slice(0, end);
+    const longestRun = longestBacktickRun(excerpt);
+    const fence = "`".repeat(Math.max(3, longestRun + 1));
+    lines.push("", fence, excerpt, fence);
   }
   return neutralise(lines.join("\n"));
 }

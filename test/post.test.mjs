@@ -372,6 +372,20 @@ test("failureBody handles a raw answer with 300,000 backtick runs", () => {
   assert.ok(body.startsWith("## AI review of abc1234def"));
 });
 
+test("failureBody sizes its fence from the 4000-character excerpt so long backtick runs stay under GitHub's limit", () => {
+  const allBackticks = failureBody(sha, "failed", "`".repeat(40000));
+  assert.ok(allBackticks.length <= 65536, `expected <= 65536 chars, got ${allBackticks.length}`);
+  assert.ok(allBackticks.endsWith(`\n${"`".repeat(4001)}\n${"`".repeat(4000)}\n${"`".repeat(4001)}`));
+
+  const trailingBackticks = failureBody(sha, "failed", "x".repeat(4000) + "`".repeat(40000));
+  assert.ok(trailingBackticks.length <= 65536, `expected <= 65536 chars, got ${trailingBackticks.length}`);
+  assert.ok(trailingBackticks.endsWith(`\n\`\`\`\n${"x".repeat(4000)}\n\`\`\``));
+
+  const straddlingBackticks = failureBody(sha, "failed", "x".repeat(3995) + "`".repeat(40000));
+  assert.ok(straddlingBackticks.length <= 65536, `expected <= 65536 chars, got ${straddlingBackticks.length}`);
+  assert.ok(straddlingBackticks.endsWith(`\n${"`".repeat(6)}\n${"x".repeat(3995)}${"`".repeat(5)}\n${"`".repeat(6)}`));
+});
+
 test("a finding path with 300,000 backtick runs still makes a body", () => {
   const odd = { ...outsideFinding, path: "`a".repeat(300000) };
   const body = reviewBody({ sha, answer: { summary, findings: [] }, inBody: [odd], dropped: [], diffCut: false });
